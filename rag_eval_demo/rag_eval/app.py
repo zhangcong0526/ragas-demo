@@ -938,7 +938,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             docs_box = gr.Textbox(
                 label="检索到的上下文 (retrieved_contexts)",
                 lines=5,
-                info="注：[Doc N] 为知识库原始编号，括号内「生成时编号 Document k」与回答中的引用一一对应；分数含义随检索方式变化：关键词匹配=命中次数（整数）、向量语义=余弦相似度（0~1）、混合=融合分；勾选「启用向量重排」后显示重排后语义相似度（0~1）。",
+                info="注：[Doc N] 为知识库原始编号，括号内「生成时编号 Document k」与回答中的引用一一对应；分数含义随检索方式变化：关键词匹配=命中次数（整数）、向量语义=余弦相似度（0～1）、混合=融合分；勾选「启用向量重排」后显示重排后语义相似度（0～1）。",
             )
         log_box = gr.Textbox(
             label="本次全链路 Trace 日志文件（打开该 JSON 可复盘完整检索得分、Prompt 长度与 Token 用量）"

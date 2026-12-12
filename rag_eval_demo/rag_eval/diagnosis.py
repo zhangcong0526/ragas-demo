@@ -418,7 +418,7 @@ def diagnose_ab_comparison(
         verdict_title = f"✅ 工程决策：推荐采纳【{b['label']}】（有效改进）"
         next_step = (
             f"确定性规则指标与多数分层指标同向提升（{improved_count} 升 / {declined_count} 降），"
-            f"可以采纳 {b['label']} 作为新基线；若要上生产环境，建议扩充到 30~50 条业务样本并连跑 2~3 次确认均值稳定。"
+            f"可以采纳 {b['label']} 作为新基线；若要上生产环境，建议扩充到 30～50 条业务样本并连跑 2～3 次确认均值稳定。"
         )
     elif declined_count >= 3 or (rule_delta < -0.05 and declined_count >= 2):
         decision = "keep_a"
