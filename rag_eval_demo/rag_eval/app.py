@@ -159,6 +159,12 @@ SAMPLE_CASES = [
         "拉格属于印度古典音乐：它是印度古典音乐中的旋律框架。（依据 Doc 0）",
         "换问法稳健性样本 → 预期 ✅ 通过（不提「印度古典音乐」原词，考察检索器与评委对同义改写的适应度）",
     ),
+    (
+        "拉格的定义是什么？",
+        "- 拉格是印度古典音乐中的旋律框架",
+        "拉格是印度古典音乐中的旋律框架。（依据 Doc 0）",
+        "正向覆盖题（知识库有答案）→ 预期 ✅ 通过；补齐 Doc 0（核心定义）的覆盖空白",
+    ),
 ]
 
 CASE_LABELS = [f"样本{i + 1}：{c[0]}" for i, c in enumerate(SAMPLE_CASES)]
@@ -273,11 +279,11 @@ KB_DESIGN_GUIDE_MD = textwrap.dedent(
     ---
     ### 🧪 小白实战：怎么搭建你自己的第一份 RAGAS 测试集？
 
-    很多新手以为“随便凑 10 个问题”就是测试集，结果测出来的全是高分，一上线还是被用户骂。观察本项目的 **8 条内置样本**，它其实浓缩了企业级**黄金测试集（Golden Dataset）的 3 类必测题型**：
+    很多新手以为“随便凑 10 个问题”就是测试集，结果测出来的全是高分，一上线还是被用户骂。观察本项目的 **9 条内置样本**，它其实浓缩了企业级**黄金测试集（Golden Dataset）的 3 类必测题型**：
 
     | 题型分类 | 建议配比 | 对应本项目样本 | 它专门用来抓什么 Bug？ |
     |---|---|---|---|
-    | **① 正向基础覆盖题** | **约 60%** | 样本 1、5、6、7（演奏 / 种类 / 情感 / 乐器） | 验证核心业务知识“检索找不找得到、回答答不答得全”（比如本项目中 Doc 3 和 Doc 4 都有演奏方式，测出 `Recall=0.50`） |
+    | **① 正向基础覆盖题** | **约 60%** | 样本 1、5、6、7、9（演奏 / 种类 / 情感 / 乐器 / 定义） | 验证核心业务知识“检索找不找得到、回答答不答得全”（比如本项目中 Doc 3 和 Doc 4 都有演奏方式，测出 `Recall=0.50`） |
     | **② 换问法 / 多跳细节题** | **约 25%** | 样本 4、8（间接问印度、换问法问音乐类型） | 用户不会按文档原话提问！用来测试检索器和评委在同义改写、跨段落拼合时的稳健性 |
     | **③ 超纲拒答负样本** | **约 15%** | 样本 2、3（问 ragas 0.3 框架） | **防幻觉生死线！** 故意问知识库没有或名称相似的问题，检查系统是“诚实拒答”还是“不懂装懂瞎编” |
 
@@ -287,6 +293,67 @@ KB_DESIGN_GUIDE_MD = textwrap.dedent(
     3. **测试集必须像代码一样进 Git 版本管理**：RAGAS 的 `Dataset(backend="local/csv", root_dir="evals")` 会把测试集存成 `evals/datasets/*.csv`，改标准和改代码一样需要评审。
     """
 ).strip()
+
+def build_coverage_report() -> str:
+    """Tab② 一键体检：离线验证内置测试集的知识库覆盖面（不调 LLM，毫秒级）
+
+    判定口径（与 Tab② 配比表一致）：
+      正向/换问法样本：关键词检索至少命中 1 篇文档 → 资料可达
+      超纲负样本：知识库无该主题内容——0 命中，或仅有低分弱命中（如单字撞车），
+        生成层应诚实拒答而非编造
+      同时输出「文档 × 样本」覆盖矩阵（按 top-3 命中归属）与题型配比统计。
+    """
+    lines = ["### 🧪 覆盖度体检结果（离线计算，未调用任何 LLM）", ""]
+    doc_hit_count = {}
+    n_pos = n_para = n_ood = 0
+    all_ok = True
+
+    for idx, (q, _notes, _ref, hint) in enumerate(SAMPLE_CASES, 1):
+        docs = rag_client.retrieve_documents(q, top_k=len(DOCUMENTS))
+        hits = (
+            ", ".join(f"Doc {d['document_id']}({d['similarity_score']}分)" for d in docs)
+            or "0 篇"
+        )
+        if "超纲" in hint:
+            n_ood += 1
+            ok = not docs or max(d["similarity_score"] for d in docs) < 3
+            expect = "超纲：应 0 命中或仅低分弱命中"
+        elif "换问法" in hint:
+            n_para += 1
+            ok = len(docs) > 0
+            expect = "换问法：至少命中 1 篇"
+        else:
+            n_pos += 1
+            ok = len(docs) > 0
+            expect = "正向覆盖：至少命中 1 篇"
+        for d in docs[:3]:
+            doc_hit_count.setdefault(d["document_id"], []).append(idx)
+        all_ok = all_ok and ok
+        lines.append(
+            f"- {'✅' if ok else '❌'} 样本 {idx}「{q}」→ {expect}；实际命中：{hits}"
+        )
+
+    lines += ["", "**📚 知识库覆盖矩阵（按 top-3 命中归属）**"]
+    for doc_id in range(len(DOCUMENTS)):
+        samples = doc_hit_count.get(doc_id, [])
+        covered = "、".join(f"样本 {s}" for s in samples) or "⚠️ 从未进入任何样本的 top-3"
+        lines.append(f"- Doc {doc_id}（{DOCUMENTS[doc_id]}）→ {covered}")
+
+    total = len(SAMPLE_CASES)
+    lines += [
+        "",
+        f"**📊 题型配比**：正向 {n_pos} 条（{n_pos / total:.0%}）/ 换问法 {n_para} 条（{n_para / total:.0%}）"
+        f"/ 超纲 {n_ood} 条（{n_ood / total:.0%}）（建议配比：约 60% / 25% / 15%）",
+        "",
+        (
+            "**🏁 总体结论**：✅ 全部通过——每条样本的检索可达性 / 拒答预期均成立，"
+            "可以放心去 Tab ① 跑真实评测。"
+            if all_ok
+            else "**🏁 总体结论**：⚠️ 存在未达预期的样本，请检查样本问题或知识库文档后重试。"
+        ),
+    ]
+    return "\n".join(lines)
+
 
 # 面试话术参考：每个话题的参考回答要点（结合本项目真实实现与踩过的坑）
 INTERVIEW_QA = [
@@ -735,12 +802,22 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
     with gr.Tab("② 知识库与测试集设计"):
         gr.Markdown(
             "### 📚 当前演示知识库（RAG 检索源，共 5 条文档）\n"
-            "全部关于印度古典音乐里的 **“拉格（Raga）”** —— 这正是官方模板自带的撞名彩蛋（与 `Ragas` 评测框架同名）。"
-            "因此：**问印度音乐，系统找得到资料；问 Ragas 0.3 软件框架，系统必然找不到资料（专门用来测防幻觉拒答！）**。"
+            "全部关于印度古典音乐里的 **“拉格（Raga）”** —— 它的英文叫法 `Raga` 与评测框架 `Ragas` 名字非常像（官方教程故意用这个音乐知识库做示例，正好是个“撞名彩蛋”）。\n\n"
+            "所以：**问印度音乐**（知识库里写了）→ 系统找得到资料；**问 `Ragas 0.3` 评测框架**（知识库里一个字没提）→ 系统应该诚实回答“找不到”，而不是拿音乐知识瞎编——下面的超纲负样本就专门用来测这件事。"
         )
         kb_md = "\n".join(f"- 📄 **Doc {i}**：{d}" for i, d in enumerate(DOCUMENTS))
         gr.Markdown(kb_md)
         gr.Markdown(KB_DESIGN_GUIDE_MD)
+        gr.Markdown(
+            "---\n### 🔬 测试集覆盖度一键体检\n"
+            "逐条内置样本**离线**跑一遍关键词检索（不调 LLM、免 API Key、毫秒级），验证两件事：\n"
+            "① 每条正向/换问法样本能否命中知识库（资料可达）；每条超纲样本是否 0 命中（拒答预期成立）；\n"
+            "② 5 条文档是否被样本完整覆盖（覆盖矩阵）。\n"
+            "改了 `SAMPLE_CASES` 或知识库文档后，先点这里体检，再去 Tab ① 跑真实评测。"
+        )
+        cov_btn = gr.Button("▶ 运行覆盖度体检（免 Key、毫秒级）", variant="secondary")
+        cov_md = gr.Markdown("点击上方按钮开始体检…")
+        cov_btn.click(build_coverage_report, inputs=None, outputs=cov_md)
 
     with gr.Tab("③ 关于本演示与面试备讲"):
         # 内置样本 × 参考答案汇总表（数据源与 Tab① 完全一致，来自 SAMPLE_CASES）
