@@ -258,7 +258,9 @@ class ExampleRAG:
         )
         return rescored
 
-    def retrieve_documents(self, query: str, top_k: int = 3, rerank: bool = False) -> List[Dict[str, Any]]:
+    def retrieve_documents(
+        self, query: str, top_k: int = 3, rerank: bool = False, min_score: int = 0
+    ) -> List[Dict[str, Any]]:
         """
         Retrieve top-k most relevant documents for the query
 
@@ -314,13 +316,35 @@ class ExampleRAG:
             )
         )
 
+        # 阈值过滤插入点：剔除关键词命中数低于阈值的陪跑文档（0 = 关闭，默认）
+        # 教学点：候选变少后 Context Precision 通常上涨、Context Recall 可能下跌（跷跷板）
+        if min_score > 0 and retrieved_docs:
+            before_ids = [d["document_id"] for d in retrieved_docs]
+            retrieved_docs = [
+                d for d in retrieved_docs if d["similarity_score"] >= min_score
+            ]
+            self.traces.append(
+                TraceEvent(
+                    event_type="retrieval",
+                    component="retriever",
+                    data={
+                        "operation": "threshold_filter",
+                        "min_score": min_score,
+                        "before_ids": before_ids,
+                        "after_ids": [d["document_id"] for d in retrieved_docs],
+                    },
+                )
+            )
+
         # Reranker 插入点：在「检索选出候选」之后、「送入生成」之前，只改顺序不增减
         if rerank and retrieved_docs:
             retrieved_docs = self.rerank_documents(query, retrieved_docs)
 
         return retrieved_docs
 
-    def generate_response(self, query: str, top_k: int = 3, rerank: bool = False) -> str:
+    def generate_response(
+        self, query: str, top_k: int = 3, rerank: bool = False, min_score: int = 0
+    ) -> str:
         """
         Generate response to query using retrieved documents
 
@@ -337,7 +361,9 @@ class ExampleRAG:
             )
 
         # Retrieve relevant documents
-        retrieved_docs = self.retrieve_documents(query, top_k, rerank=rerank)
+        retrieved_docs = self.retrieve_documents(
+            query, top_k, rerank=rerank, min_score=min_score
+        )
 
         if not retrieved_docs:
             return "知识库中未检索到与问题相关的文档，无法回答该问题。"
@@ -406,7 +432,12 @@ class ExampleRAG:
             return f"Error generating response: {str(e)}"
 
     def query(
-        self, question: str, top_k: int = 3, rerank: bool = False, run_id: Optional[str] = None
+        self,
+        question: str,
+        top_k: int = 3,
+        rerank: bool = False,
+        min_score: int = 0,
+        run_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Complete RAG pipeline: retrieve documents and generate response
@@ -441,8 +472,12 @@ class ExampleRAG:
         )
 
         try:
-            retrieved_docs = self.retrieve_documents(question, top_k, rerank=rerank)
-            response = self.generate_response(question, top_k, rerank=rerank)
+            retrieved_docs = self.retrieve_documents(
+                question, top_k, rerank=rerank, min_score=min_score
+            )
+            response = self.generate_response(
+                question, top_k, rerank=rerank, min_score=min_score
+            )
 
             result = {"answer": response, "run_id": run_id}
 
