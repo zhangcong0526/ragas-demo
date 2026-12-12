@@ -407,12 +407,13 @@ def run_rag_and_eval(question, grading_notes, top_k):
         return "请先输入问题", "", "", "", None, None
     question = question.strip()
 
-    # 1) 检索过程可视化
+    # 1) 检索过程可视化（Doc N 为知识库原始编号；括号内为生成阶段按相似度排序后的临时编号，
+    #    与 RAG 回答中「（Document k）」的引用一一对应，方便演示时对照原文）
     docs = rag_client.retrieve_documents(question, top_k=int(top_k))
     if docs:
         doc_table = "\n".join(
-            f"[Doc {d['document_id']}] 关键词命中数(相似度) {d['similarity_score']}\n{d['content']}"
-            for d in docs
+            f"[Doc {d['document_id']}](生成时编号 Document {pos}) 关键词命中数(相似度) {d['similarity_score']}\n{d['content']}"
+            for pos, d in enumerate(docs, 1)
         )
     else:
         doc_table = "（未检索到任何相关文档）"
@@ -642,7 +643,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             docs_box = gr.Textbox(
                 label="检索到的上下文 (retrieved_contexts)",
                 lines=5,
-                info="注：此处数字为关键词共现次数（整数）；生成前会按位置重编号为 Document 1..k。",
+                info="注：[Doc N] 为知识库原始编号，括号内「生成时编号 Document k」为按相似度排序后的临时编号，与回答中的引用一一对应；相似度为关键词共现次数（整数）。",
             )
         log_box = gr.Textbox(
             label="本次全链路 Trace 日志文件（打开该 JSON 可复盘完整检索得分、Prompt 长度与 Token 用量）"

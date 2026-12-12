@@ -84,7 +84,7 @@ rag_eval/
 .\.venv\Scripts\python.exe test_diagnosis.py      # 诊断与结论引擎单元测试（毫秒级，免 Key）
 .\.venv\Scripts\python.exe test_beginner_flow.py  # 最小 CLI 数据集、对比表与 UI 挂载测试
 .\.venv\Scripts\python.exe test_embed.py          # 验证百炼/本地嵌入模型可用性
-.\.venv\Scripts\python.exe test_zh.py             # 验证 4 条内置样本端到端判分与中文理由
+.\.venv\Scripts\python.exe test_zh.py             # 验证 8 条内置样本端到端判分与中文理由
 .\.venv\Scripts\python.exe test_layers.py         # 验证分层四指标并发与缺参考答案跳过容错
 .\.venv\Scripts\python.exe test_compare.py        # 验证 A/B 实验跑批与三层决策报告输出
 .\.venv\Scripts\python.exe test_ui_logic.py       # 验证 UI 回调契约与多次运行稳定性
@@ -93,3 +93,25 @@ rag_eval/
 配套深度学习文档请阅读仓库顶层 `docs/` 目录下的：
 - `docs/RAGAS小白实战学习指南.md`（零基础系统学习：基本用法 → 开展评测 → 读数下结论）
 - `docs/RAGAS演示讲解稿.md`（演示与面试逐幕讲解稿）
+
+---
+
+## 五、常见疑问：`Doc N` 与 `Document k` 为什么对不上？
+
+单条评测界面（Tab ①）会同时出现**两套编号**，它们指向的是**同一段原文**，只是所处阶段不同：
+
+| 编号 | 出现位置 | 含义 |
+|---|---|---|
+| `Doc 0~4` | 「检索到的上下文」面板 | 知识库 5 条文档在 `DOCUMENTS` 列表中的**固定下标**（原始编号） |
+| `Document 1..k` | RAG 回答中的「（Document k）」引用 | 生成时按**相似度排序后**的临时位置编号（LLM 只能看到这套） |
+
+**对照方法**：检索面板每条已直接标注映射关系，例如：
+
+```text
+[Doc 3](生成时编号 Document 2) 关键词命中数(相似度) 5
+拉格的演奏需要在既定结构内进行即兴发挥。
+```
+
+回答里写「（Document 2）」即对应知识库 `Doc 3` 的这段原文。
+
+> 💡 为什么不直接让 LLM 引用 `Doc N`？因为 LLM 只能看见 prompt 里注入的上下文，感知不到知识库编号；按生成时的位置编号引用是所有 RAG 系统的通用做法，并非 bug。
