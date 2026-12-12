@@ -63,6 +63,7 @@ async def _run_one(rag_client, llm, row: Dict[str, Any], top_k: int) -> Dict[str
         "top_k": top_k,
         "n_contexts": len(contexts),
         "answer": answer,
+        "grading_notes": notes,
     }
     for layer in ("retrieval", "generation"):
         for key, item in layers[layer].items():

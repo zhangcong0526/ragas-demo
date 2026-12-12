@@ -12,6 +12,8 @@
 
 from typing import Any, Dict, List, Optional
 
+from metrics_custom import _grams, split_key_points
+
 REFUSAL_MARKERS = (
     "无法回答",
     "不能回答",
@@ -270,6 +272,49 @@ def _short_cell(va: Optional[float], vb: Optional[float]) -> str:
     return f"{sa} → {sb} (＝)"
 
 
+def _miss_detail(hit: set, point_grams: set) -> str:
+    """把「命中/没命中哪些字」翻译成小白能读懂的短语。"""
+    h, n = len(hit), len(point_grams)
+    if h == 0:
+        return "一片都没撞上"
+    if h == n:
+        return "全部撞中"
+    missed = sorted(point_grams - hit)
+    shown = "、".join(missed[:3])
+    more = "…" if len(missed) > 3 else ""
+    return f"缺「{shown}{more}」"
+
+
+def _rule_coverage_explain_cell(ra: Dict[str, Any], rb: Dict[str, Any]) -> str:
+    """规则覆盖率「怎么算的」一格：写清要点原文 + 切片数 + A/B 各撞中几片、缺哪些片。
+
+    这是 5 项指标里唯一零 LLM、可逐字复现的一列——把 0.08 → 1.00 的分子分母直接摊开。
+    缺评分标准或回答时回退为占位符，不影响旧数据渲染。
+    """
+    notes = (ra.get("grading_notes") or rb.get("grading_notes") or "").strip()
+    if not notes:
+        return "—"
+    points = split_key_points(notes)
+    if not points:
+        return "—"
+    grams_a = _grams(ra.get("answer") or "")
+    grams_b = _grams(rb.get("answer") or "")
+    segs: List[str] = []
+    for idx, point in enumerate(points, 1):
+        point_grams = _grams(point)
+        if not point_grams:
+            continue
+        hit_a, hit_b = point_grams & grams_a, point_grams & grams_b
+        n = len(point_grams)
+        name = "评分要点" if len(points) == 1 else f"要点{idx}"
+        segs.append(
+            f"{name}「{point}」按每 2 字切成 {n} 片："
+            f"A 撞中 {len(hit_a)}/{n}（{_miss_detail(hit_a, point_grams)}）、"
+            f"B 撞中 {len(hit_b)}/{n}（{_miss_detail(hit_b, point_grams)}）"
+        )
+    return "；".join(segs) if segs else "—"
+
+
 def _align_ab_pairs(
     rows_a: List[Dict[str, Any]], rows_b: List[Dict[str, Any]]
 ) -> List[tuple]:
@@ -302,11 +347,32 @@ def build_sample_detail_table(
     if not pairs:
         return ""
 
+    # 第一层 ↔ 第二层 的桥梁：第一层每格 = 本表同一列（同一配置）各行分数的平均，
+    # 现场用忠实度按 A/B 两列各算一次给小白看
+    bridge = ""
+    fa_a_vals = [p[0].get("faithfulness") for p in pairs]
+    fa_b_vals = [p[1].get("faithfulness") for p in pairs]
+    if fa_a_vals and all(isinstance(v, (int, float)) for v in fa_a_vals + fa_b_vals):
+        a_mean = sum(fa_a_vals) / len(fa_a_vals)
+        b_mean = sum(fa_b_vals) / len(fa_b_vals)
+        a_txt = "、".join(f"{v:.2f}" for v in fa_a_vals)
+        b_txt = "、".join(f"{v:.2f}" for v in fa_b_vals)
+        bridge = (
+            f"**和第一层均值表的关系**：第一层每一格 = 本表同一列（同一配置）各行分数的平均。"
+            f"例如忠实度：A 列 = 本表 A 的 {len(pairs)} 行（{a_txt}）的平均 = {a_mean:.2f}，"
+            f"正是第一层 A 那格；B 列 = {len(pairs)} 行（{b_txt}）的平均 = {b_mean:.2f}，"
+            f"正是第一层 B 那格。"
+        )
+
     lines = [
         "#### 🔎 第二层：逐样本明细拆解（排障永远先看明细，别被平均分骗了）",
         "",
-        f"| # | 样本问题 | 检索篇数 ({a['id']}→{b['id']}) | 召回率 Recall | 忠实度 Faithfulness | 相关性 Relevancy | 规则覆盖率 | 单条变化解读 |",
-        "|---|---|---|---|---|---|---|---|",
+    ]
+    if bridge:
+        lines += [bridge, ""]
+    lines += [
+        f"| # | 样本问题 | 检索篇数 ({a['id']}→{b['id']}) | 召回率 Recall | 忠实度 Faithfulness | 相关性 Relevancy | 规则覆盖率 | 规则覆盖率怎么算的 | 单条变化解读 |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
 
     for idx, (ra, rb) in enumerate(pairs, 1):
@@ -317,6 +383,7 @@ def build_sample_detail_table(
         fa_a, fa_b = ra.get("faithfulness"), rb.get("faithfulness")
         ar_a, ar_b = ra.get("answer_relevancy"), rb.get("answer_relevancy")
         ru_a, ru_b = ra.get("keypoint_coverage"), rb.get("keypoint_coverage")
+        rule_calc = _rule_coverage_explain_cell(ra, rb)
 
         if ca == cb:
             if (cr_b is not None and cr_b == 0.0) and (ru_b is not None and ru_b < 0.2):
@@ -334,9 +401,17 @@ def build_sample_detail_table(
 
         lines.append(
             f"| {idx} | {q_short} | {ca} → {cb} 篇 | {_short_cell(cr_a, cr_b)} | "
-            f"{_short_cell(fa_a, fa_b)} | {_short_cell(ar_a, ar_b)} | {_short_cell(ru_a, ru_b)} | {note} |"
+            f"{_short_cell(fa_a, fa_b)} | {_short_cell(ar_a, ar_b)} | {_short_cell(ru_a, ru_b)} | {rule_calc} | {note} |"
         )
 
+    lines += [
+        "",
+        "**🧮 分数从哪来（按列一句话）**",
+        "- **检索篇数**：检索器实际返回的文档数——top-k 只是上限，字没撞上就不返回，所以 top-k=3 也可能只返回 1 篇。",
+        "- **召回率 / 精确度**：LLM 裁判把「参考答案」拆成几条断言，逐条判断是否被检索文档支撑——语义判断，没有算术公式，±0.02 内浮动属裁判正常抖动。",
+        "- **忠实度 / 相关性**：忠实度 = 裁判把「回答」拆成一句句陈述、数有上下文依据的占比；相关性 = 嵌入模型量「回答与问题」的语义贴合度。",
+        "- **规则覆盖率（唯一可逐字复现）**：评分要点按每 2 字滑窗切片（如「演奏需要在…」→ 演奏、奏需、要在…共 13 片），数回答撞中了多少片、再算占比——「怎么算的」列就是把这道算术摊开给你看。",
+    ]
     return "\n".join(lines)
 
 
