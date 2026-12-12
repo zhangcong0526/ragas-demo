@@ -140,7 +140,7 @@ def diagnose_single_eval(
         )
         next_actions = [
             "优先调大检索 top-k（例如从 1 调到 3~5），看召回率是否立刻回升。",
-            "将玩具级关键词检索升级为【向量检索（Embedding）或混合检索（BM25 + 向量）】。",
+            "换个更聪明的找资料方式：现在的检索只认「问题里出现过的字」，换个问法就找不到资料。升级为按语义找——向量检索（Embedding，按意思相近匹配），或混合检索（BM25 + 向量，字面命中与语义理解双保险）。",
             "检查知识库分块（Chunking）是否把同一知识点的上下文切碎了。",
         ]
     elif cp is not None and cp < 0.70 and (cr is None or cr >= 0.70) and (fa is None or fa >= 0.65):
