@@ -46,15 +46,23 @@ def _grams(text: str) -> set:
 def split_key_points(grading_notes: str) -> List[str]:
     """把 grading_notes 拆成要点列表
 
-    支持三种写法（演示里常见）：
+    支持四种写法（演示里常见）：
       行首 "- xxx"（多行列表）
       同行 " - xxx"（前后带空格的连字符，避免破坏 top-k / pass-fail 这类词）
+      汉字之间的连字符（如「即兴发挥-必须由三人合奏」，两侧空格可有可无——
+        小白手输常漏空格，静默合并成一条会产生误导性的单要点分数）
       分号 / 换行分隔
     """
     notes = (grading_notes or "").strip()
     if not notes:
         return []
-    parts = re.split(r"(?:^|[\n；;])\s*[-•*]\s+|\s+[-•*]\s+|\n|；|;", notes)
+    parts = re.split(
+        r"(?:^|[\n；;])\s*[-•*]\s+"
+        r"|\s+[-•*]\s+"
+        r"|(?<=[\u4e00-\u9fff])\s*[-•*]\s*(?=[\u4e00-\u9fff])"
+        r"|\n|；|;",
+        notes,
+    )
     points = [p.strip(" -•*\t") for p in parts]
     return [p for p in points if len(p) >= 2]
 

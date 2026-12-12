@@ -54,6 +54,25 @@ def _fmt_score(val: Optional[float]) -> str:
     return "—（未算）" if val is None else f"{val:.2f}"
 
 
+def _retrieval_upgrade_action(retriever_mode: Optional[str]) -> str:
+    """按当前检索方式给出不同的召回优化建议（写死文案在混合模式下会自相矛盾）"""
+    if retriever_mode == "向量语义":
+        return (
+            "当前已是「向量语义」检索（按语义相近匹配，换问法也能召回）：升级检索器的空间已用完，"
+            "召回仍不足时优先调大 top-k，并确认知识库原文确实包含该信息——语义检索解决「换问法找不到」，"
+            "解决不了「知识库没有」。"
+        )
+    if retriever_mode == "关键词+向量混合":
+        return (
+            "当前已是「关键词+向量混合」检索（字面命中与语义理解双保险）：检索器升级空间已用完，"
+            "召回仍不足时优先调大 top-k、检查知识库覆盖，并确认页面底部嵌入模型状态是否就绪。"
+        )
+    return (
+        "换个更聪明的找资料方式：现在的检索只认「问题里出现过的字」，换个问法就找不到资料。"
+        "升级为按语义找——向量检索（Embedding，按意思相近匹配），或混合检索（BM25 + 向量，字面命中与语义理解双保险）。"
+    )
+
+
 def diagnose_single_eval(
     question: str,
     answer: str,
@@ -61,6 +80,7 @@ def diagnose_single_eval(
     layers: Dict[str, Any],
     rule_score: Optional[float] = None,
     judge_verdict: Optional[str] = None,
+    retriever_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """根据单条样本的多维指标组合，给出确定性的故障定位与行动结论。"""
     cp = _get_metric_val(layers, "retrieval", "context_precision")
@@ -140,7 +160,7 @@ def diagnose_single_eval(
         )
         next_actions = [
             "优先调大检索 top-k（例如从 1 调到 3~5），看召回率是否立刻回升。",
-            "换个更聪明的找资料方式：现在的检索只认「问题里出现过的字」，换个问法就找不到资料。升级为按语义找——向量检索（Embedding，按意思相近匹配），或混合检索（BM25 + 向量，字面命中与语义理解双保险）。",
+            _retrieval_upgrade_action(retriever_mode),
             "检查知识库分块（Chunking）是否把同一知识点的上下文切碎了。",
         ]
     elif cp is not None and cp < 0.70 and (cr is None or cr >= 0.70) and (fa is None or fa >= 0.65):

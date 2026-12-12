@@ -692,6 +692,7 @@ def compose_single_diagnosis_md(
     layers_result: dict,
     rule_value: float = None,
     judge_verdict: str = None,
+    retriever_mode: str = None,
 ) -> str:
     """把分层指标 + 规则覆盖率 + 端到端判分组合成小白可读的诊断与行动结论卡。"""
     verdict = judge_verdict or (state or {}).get("verdict") or None
@@ -702,12 +703,16 @@ def compose_single_diagnosis_md(
         layers=layers_result,
         rule_score=rule_value,
         judge_verdict=verdict,
+        retriever_mode=retriever_mode,
     )
     return format_single_diagnosis(diag)
 
 
-async def _evaluate_deep_bundle(question, notes, reference, top_k, state):
-    """分层评测核心实现：一次运行产出四栏基础输出 + 自动诊断结论卡。"""
+async def _evaluate_deep_bundle(question, notes, reference, top_k, state, search_mode=SEARCH_MODES[0]):
+    """分层评测核心实现：一次运行产出四栏基础输出 + 自动诊断结论卡。
+
+    search_mode 用于让诊断建议感知当前检索方式（如已切混合检索就不再建议"升级为混合检索"）。
+    """
     question = (question or "").strip()
     if not question:
         empty_diag = "💡 请先输入问题并运行评测，此处将自动生成**评测结果解读与下一步调优结论**。"
@@ -747,6 +752,7 @@ async def _evaluate_deep_bundle(question, notes, reference, top_k, state):
         state=state,
         layers_result=result,
         rule_value=rule_value,
+        retriever_mode=search_mode,
     )
     return (
         format_layer(result, "retrieval"),
@@ -757,18 +763,18 @@ async def _evaluate_deep_bundle(question, notes, reference, top_k, state):
     )
 
 
-async def run_deep_eval(question, notes, reference, top_k, state):
+async def run_deep_eval(question, notes, reference, top_k, state, search_mode=SEARCH_MODES[0]):
     """分层指标评测（保持 4 返回值契约，兼容 test_ui_logic.py）：检索 / 生成 / 规则 / 状态"""
     retrieval_txt, generation_txt, rule_txt, footer_txt, _diag_md = (
-        await _evaluate_deep_bundle(question, notes, reference, top_k, state)
+        await _evaluate_deep_bundle(question, notes, reference, top_k, state, search_mode)
     )
     return retrieval_txt, generation_txt, rule_txt, footer_txt
 
 
-async def run_deep_eval_ui(question, notes, reference, top_k, state):
+async def run_deep_eval_ui(question, notes, reference, top_k, state, search_mode=SEARCH_MODES[0]):
     """Gradio 界面回调：在 4 项指标结果之外，同步渲染『🩺 自动诊断与行动结论卡』。"""
     retrieval_txt, generation_txt, rule_txt, footer_txt, diag_md = (
-        await _evaluate_deep_bundle(question, notes, reference, top_k, state)
+        await _evaluate_deep_bundle(question, notes, reference, top_k, state, search_mode)
     )
     return retrieval_txt, generation_txt, rule_txt, diag_md, footer_txt
 
@@ -987,7 +993,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
         )
         deep_btn.click(
             run_deep_eval_ui,
-            inputs=[question_tb, notes_tb, ref_box, topk_sl, run_state],
+            inputs=[question_tb, notes_tb, ref_box, topk_sl, run_state, mode_rd],
             outputs=[retrieval_box, generation_box, rule_box, diagnosis_md, embed_md],
         )
 
