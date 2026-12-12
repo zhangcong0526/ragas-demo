@@ -263,6 +263,7 @@ HANDS_ON_EXPERIMENTS_MD = textwrap.dedent(
     1. **实验 A（看懂“通过不代表没瓶颈”）**：保持默认 **样本1**，先点 `🚀 运行 RAG → 评测`（看到 `✅ 通过`），再点下方 `📊 运行分层指标评测` —— 看 **🩺 自动诊断结论卡** 如何揪出“生成很稳但检索召回只有 0.50”的隐藏短板！
     2. **实验 B（看懂“不通过反而是好事”）**：下拉切换到 **样本2（什么是 ragas 0.3）**，点运行 —— 知识库只有印度音乐，模型诚实拒答、裁判判 `❌ 不通过`，再点分层评测看系统如何判定为“防幻觉防线正常”。
     3. **实验 C（体验“标准写歪，分数全歪”）**：切回 **样本1**，在 `grading_notes` 末尾手动加上 ` - 必须由三人以上合奏`（知识库根本没这句话），再点运行 —— 模型回答一字未变，判分立刻翻转为 `❌ 不通过`！
+    4. **实验 D（亲眼看到 Reranker 发挥作用）**：勾选 `启用向量重排`，再点一次运行 —— 对比检索面板：入选的文档没变（召回率 Recall 不变），但**顺序按语义重排了**（精确度 Context Precision 提升）。这就是诊断建议「加重排器」的实际效果：只改顺序，不改候选！
     """
 ).strip()
 
@@ -401,25 +402,31 @@ def on_sample_change(label):
     return q, notes, ref, f"💡 {hint}"
 
 
-def run_rag_and_eval(question, grading_notes, top_k):
-    """一条链路跑完：检索 -> 生成 -> ragas 判分，并把上下文存进 State 供分层评测复用"""
+def run_rag_and_eval(question, grading_notes, top_k, rerank=False):
+    """一条链路跑完：检索(可选向量重排) -> 生成 -> ragas 判分，并把上下文存进 State 供分层评测复用"""
     if not question.strip():
         return "请先输入问题", "", "", "", None, None
     question = question.strip()
 
-    # 1) 检索过程可视化（Doc N 为知识库原始编号；括号内为生成阶段按相似度排序后的临时编号，
+    # 1) 检索过程可视化（Doc N 为知识库原始编号；括号内为生成阶段按位置重编号后的临时编号，
     #    与 RAG 回答中「（Document k）」的引用一一对应，方便演示时对照原文）
-    docs = rag_client.retrieve_documents(question, top_k=int(top_k))
+    docs = rag_client.retrieve_documents(question, top_k=int(top_k), rerank=bool(rerank))
     if docs:
-        doc_table = "\n".join(
-            f"[Doc {d['document_id']}](生成时编号 Document {pos}) 关键词命中数(相似度) {d['similarity_score']}\n{d['content']}"
-            for pos, d in enumerate(docs, 1)
-        )
+        if rerank:
+            doc_table = "🧠 已启用向量重排：只对入选候选重新排序（Recall 不变，Context Precision 提升）\n" + "\n".join(
+                f"[Doc {d['document_id']}](生成时编号 Document {pos}) 语义相似度(重排后) {d['semantic_score']:.3f}\n{d['content']}"
+                for pos, d in enumerate(docs, 1)
+            )
+        else:
+            doc_table = "\n".join(
+                f"[Doc {d['document_id']}](生成时编号 Document {pos}) 关键词命中数(相似度) {d['similarity_score']}\n{d['content']}"
+                for pos, d in enumerate(docs, 1)
+            )
     else:
         doc_table = "（未检索到任何相关文档）"
 
     # 2) RAG 生成（含完整 trace 落盘）
-    result = rag_client.query(question, top_k=int(top_k))
+    result = rag_client.query(question, top_k=int(top_k), rerank=bool(rerank))
     answer = result["answer"]
     log_path = result.get("logs", "")
 
@@ -626,6 +633,11 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
         )
         hint_md = gr.Markdown(f"💡 {SAMPLE_CASES[0][3]}")
         topk_sl = gr.Slider(1, 5, value=3, step=1, label="检索 top-k（每次从知识库最多取几篇文档喂给模型）")
+        rerank_cb = gr.Checkbox(
+            value=False,
+            label="启用向量重排（Reranker）：把语义最相关的文档顶到第 1 位",
+            info="只对已选出的 top-k 候选重新排序——入选文档不变（Recall 不变），顺序更合理（Context Precision 提升）。勾选前后各跑一次，对比检索面板顺序与 CP 分数！",
+        )
         run_btn = gr.Button("🚀 第二步：运行 RAG → 端到端判分", variant="primary")
 
         with gr.Row():
@@ -643,7 +655,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             docs_box = gr.Textbox(
                 label="检索到的上下文 (retrieved_contexts)",
                 lines=5,
-                info="注：[Doc N] 为知识库原始编号，括号内「生成时编号 Document k」为按相似度排序后的临时编号，与回答中的引用一一对应；相似度为关键词共现次数（整数）。",
+                info="注：[Doc N] 为知识库原始编号，括号内「生成时编号 Document k」与回答中的引用一一对应；未开重排时显示关键词共现次数（整数），勾选「启用向量重排」后显示语义相似度（0~1）。",
             )
         log_box = gr.Textbox(
             label="本次全链路 Trace 日志文件（打开该 JSON 可复盘完整检索得分、Prompt 长度与 Token 用量）"
@@ -684,7 +696,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
         )
         run_btn.click(
             run_rag_and_eval,
-            inputs=[question_tb, notes_tb, topk_sl],
+            inputs=[question_tb, notes_tb, topk_sl, rerank_cb],
             outputs=[answer_box, docs_box, score_box, zh_box, log_box, run_state],
         )
         deep_btn.click(

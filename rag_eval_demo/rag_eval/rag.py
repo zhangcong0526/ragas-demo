@@ -81,6 +81,16 @@ class SimpleKeywordRetriever(BaseRetriever):
         return scores[:k]
 
 
+def _cosine_similarity(a: List[float], b: List[float]) -> float:
+    """余弦相似度：向量重排的打分依据（0~1，越高语义越近）"""
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = sum(x * x for x in a) ** 0.5
+    norm_b = sum(y * y for y in b) ** 0.5
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return dot / (norm_a * norm_b)
+
+
 class ExampleRAG:
     """
     Simple RAG system that:
@@ -201,7 +211,54 @@ class ExampleRAG:
             )
         )
 
-    def retrieve_documents(self, query: str, top_k: int = 3) -> List[Dict[str, Any]]:
+    def rerank_documents(self, question: str, docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """向量重排（Reranker 教学演示）：只对已选出的候选按「问题-文档」语义相似度重新排序。
+
+        约定：不增减候选（Recall 不变），只改顺序（Context Precision 变化）。
+        嵌入模型复用 metrics_layer 的懒加载封装（百炼优先 / 本地 BGE 兜底）；
+        嵌入不可用时降级为原顺序，保证演示不中断。
+        """
+        if len(docs) <= 1:
+            return docs
+        try:
+            from metrics_layer import get_embeddings  # 延迟导入：rag.py 仍可独立使用
+
+            vectors = get_embeddings().embed_texts(
+                [question] + [d["content"] for d in docs]
+            )
+        except Exception as e:
+            self.traces.append(
+                TraceEvent(
+                    event_type="error",
+                    component="reranker",
+                    data={"operation": "embedding_rerank", "error": str(e)[:200]},
+                )
+            )
+            return docs
+
+        query_vec = vectors[0]
+        rescored = []
+        for doc, vec in zip(docs, vectors[1:]):
+            item = dict(doc)
+            item["semantic_score"] = _cosine_similarity(query_vec, vec)
+            rescored.append(item)
+        rescored.sort(key=lambda d: d["semantic_score"], reverse=True)
+
+        self.traces.append(
+            TraceEvent(
+                event_type="rerank",
+                component="reranker",
+                data={
+                    "operation": "embedding_rerank",
+                    "before_ids": [d["document_id"] for d in docs],
+                    "after_ids": [d["document_id"] for d in rescored],
+                    "semantic_scores": [round(d["semantic_score"], 4) for d in rescored],
+                },
+            )
+        )
+        return rescored
+
+    def retrieve_documents(self, query: str, top_k: int = 3, rerank: bool = False) -> List[Dict[str, Any]]:
         """
         Retrieve top-k most relevant documents for the query
 
@@ -257,9 +314,13 @@ class ExampleRAG:
             )
         )
 
+        # Reranker 插入点：在「检索选出候选」之后、「送入生成」之前，只改顺序不增减
+        if rerank and retrieved_docs:
+            retrieved_docs = self.rerank_documents(query, retrieved_docs)
+
         return retrieved_docs
 
-    def generate_response(self, query: str, top_k: int = 3) -> str:
+    def generate_response(self, query: str, top_k: int = 3, rerank: bool = False) -> str:
         """
         Generate response to query using retrieved documents
 
@@ -276,7 +337,7 @@ class ExampleRAG:
             )
 
         # Retrieve relevant documents
-        retrieved_docs = self.retrieve_documents(query, top_k)
+        retrieved_docs = self.retrieve_documents(query, top_k, rerank=rerank)
 
         if not retrieved_docs:
             return "知识库中未检索到与问题相关的文档，无法回答该问题。"
@@ -345,7 +406,7 @@ class ExampleRAG:
             return f"Error generating response: {str(e)}"
 
     def query(
-        self, question: str, top_k: int = 3, run_id: Optional[str] = None
+        self, question: str, top_k: int = 3, rerank: bool = False, run_id: Optional[str] = None
     ) -> Dict[str, Any]:
         """
         Complete RAG pipeline: retrieve documents and generate response
@@ -380,8 +441,8 @@ class ExampleRAG:
         )
 
         try:
-            retrieved_docs = self.retrieve_documents(question, top_k)
-            response = self.generate_response(question, top_k)
+            retrieved_docs = self.retrieve_documents(question, top_k, rerank=rerank)
+            response = self.generate_response(question, top_k, rerank=rerank)
 
             result = {"answer": response, "run_id": run_id}
 
