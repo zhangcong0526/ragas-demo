@@ -4,8 +4,8 @@ Gradio 交互学习与演示工作台 —— RAG + RAGAS 0.4 评测全流程
   Tab⓪ 零基础入门：看懂 RAGAS 4+1 输入要素、6 大指标字典、开展评测 4 步法与 25 行最小 Python 代码
   Tab① 单条评测与分层诊断：输入问题 -> 检索 -> 生成 -> Pass/Fail 判分 -> 分层四指标 + 规则指标 -> 自动诊断下结论
   Tab② 知识库与测试集设计：查看检索源文档，掌握黄金测试集（正向/换问法/超纲拒答）配比方法
-  Tab③ 关于本演示与面试备讲：技术栈全景表、内置样本对照表与高频面试追问话术
-  Tab④ 版本对比（A/B 实验）：用 Dataset + @experiment 对比两套配置，按“均值 -> 明细 -> 三步读表法”下上线结论
+  Tab③ 版本对比（A/B 实验）：用 Dataset + @experiment 对比两套配置，按“均值 -> 明细 -> 三步读表法”下上线结论
+  Tab④ 关于本演示与面试备讲：技术栈全景表、内置样本对照表与高频面试追问话术
 运行：uv run python app.py  (http://127.0.0.1:7860)
 """
 
@@ -221,7 +221,7 @@ BEGINNER_GUIDE_MD = textwrap.dedent(
        跑通单条 `检索 → 生成 → pass/fail`，遇到问题打开 `evals/logs/*.json` 看当时喂给模型的真实上下文快照。
     3. **第 3 步：跑分层指标锁定瓶颈（去 Tab ① 下半区）**
        点「运行分层指标评测」，直接阅读系统自动生成的 **🩺 诊断结论卡**——检索低就治检索，忠实度低就治幻觉，绝不盲目换模型。
-    4. **第 4 步：改一处参数跑 A/B 版本对比下结论（去 Tab ④）**
+    4. **第 4 步：改一处参数跑 A/B 版本对比下结论（去 Tab ③）**
        单次跑分回答不了“改动有没有用”。固定同一套 `Dataset`，用 `@experiment` 跑旧版 A 与新版 B，按 **「均值表 → 逐样本明细 → 三步读表法」** 决定是否上线。
 
     ---
@@ -416,7 +416,7 @@ INTERVIEW_QA = [
         """
         **一句话**：单次分数只回答“这版几分”，版本对比才回答“我的改动有没有用”。
 
-        - 本项目 Tab④：同一测试集跑 top-k=1 与 top-k=3，五个指标并列比差值
+        - 本项目 Tab③：同一测试集跑 top-k=1 与 top-k=3，五个指标并列比差值
         - 关键读法：只有检索层变化 → 瓶颈在检索；检索没动而忠实度掉了 → 问题在生成或 prompt
         - 实现用 ragas 官方 `Dataset` + `@experiment`，结果落盘成 CSV；配合 `version_experiment()`
         能把实验与 git commit 绑定——**RAGAS 把可追溯性交给 git，而不是自己造版本表**
@@ -663,7 +663,7 @@ async def format_rule(answer: str, notes: str) -> str:
 
 
 async def run_ab(choice: str):
-    """Tab④：跑 A/B 对比实验"""
+    """Tab③：跑 A/B 对比实验"""
     use_all = str(choice).startswith("8")
     samples = SAMPLE_CASES if use_all else [SAMPLE_CASES[0], SAMPLE_CASES[3]]
     try:
@@ -689,7 +689,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
         f"""
         # 🎯 RAG + RAGAS 0.4 评测学习与实战工作台
         **全链路拆解**：用户提问 → 关键词检索（`top-k`）→ LLM 生成（`{MODEL_NAME}`）→ **端到端裁判 + 四大分层指标 + 规则门禁 → 自动诊断下结论**
-        **小白建议学习顺序**：先看 **⓪ 零基础入门** 认准输入字段与指标含义 → 去 **① 主演示** 动手跑单条评测并看诊断卡 → 去 **② 知识库** 学测试集配比 → 去 **④ 版本对比** 学看表做上线决策。
+        **小白建议学习顺序**：先看 **⓪ 零基础入门** 认准输入字段与指标含义 → 去 **① 主演示** 动手跑单条评测并看诊断卡 → 去 **② 知识库** 学测试集配比 → 去 **③ 版本对比** 学看表做上线决策。
         """
     )
 
@@ -819,7 +819,41 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
         cov_md = gr.Markdown("点击上方按钮开始体检…")
         cov_btn.click(build_coverage_report, inputs=None, outputs=cov_md)
 
-    with gr.Tab("③ 关于本演示与面试备讲"):
+    with gr.Tab("③ 版本对比（A/B 实验 · 看表下结论）"):
+        gr.Markdown(
+            textwrap.dedent(
+                """
+                ### 📈 第四步：版本对比与工程决策（评测真正产生价值的地方）
+
+                单次跑分只能回答「这版几分」，**固定测试集做 A/B 版本对比，才能回答「我这次改代码到底有没有用、能不能上线」**。
+
+                | 对比项 | 配置 A（对照组） | 配置 B（实验组） |
+                |---|---|---|
+                | 检索策略 | `top-k = 1`（每次只取最相关 1 篇文档） | `top-k = 3`（每次最多取 3 篇文档） |
+                | 模拟场景 | 上下文省 Token，但可能漏掉分散在多篇文档里的要点 | 召回更全，但需观察是否混入无关文档拉低忠实度 |
+
+                **本页自动输出三层报告教你读表下结论**：
+                1. **第一层（整体均值表）**：一眼看 5 项指标的大盘涨跌方向（差值超过 `±0.02` 才标箭头，过滤微小浮点误差）。
+                2. **第二层（逐样本明细表）**：揪出哪条样本真正受益、哪条样本因“只命中 1 篇文档”稀释了涨幅、哪条是超纲拒答题。
+                3. **第三层（三步读表法与工程决策）**：用零抖动的规则指标锚定真伪提升，自动给出 **【推荐采纳 / 保留原配置 / 差异不显著】** 的明确结论。
+                """
+            )
+        )
+        cmp_choice = gr.Radio(
+            choices=["2 条样本（约 30 秒，仅正向题，最易看清检索增益）", "8 条样本（完整测试集，含正向覆盖 / 换问法 / 2 条超纲拒答负样本，样本更多均值更稳）"],
+            value="2 条样本（约 30 秒，仅正向题，最易看清检索增益）",
+            label="选择实验测试集规模",
+        )
+        cmp_btn = gr.Button("▶ 运行 A/B 实验并生成三层决策报告（top-k=1 vs top-k=3）", variant="primary")
+        cmp_md = gr.Markdown("点击上方按钮开始运行 `@experiment` 对比实验…")
+        cmp_log = gr.Textbox(
+            label="实验落盘产物（两份 ragas Experiment CSV 路径，可直接用 Excel 或编辑器查看原始列）",
+            lines=3,
+            interactive=False,
+        )
+        cmp_btn.click(run_ab, inputs=[cmp_choice], outputs=[cmp_md, cmp_log])
+
+    with gr.Tab("④ 关于本演示与面试备讲"):
         # 内置样本 × 参考答案汇总表（数据源与 Tab① 完全一致，来自 SAMPLE_CASES）
         # 注意：Markdown 段落行若缩进 >=4 空格会被渲染成代码块，因此各段先 dedent 再拼接
         ref_rows = "\n".join(
@@ -864,40 +898,6 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
                 gr.Markdown(f"**Q：{q}**")
                 gr.Markdown(textwrap.dedent(a).strip())
                 gr.Markdown("---")
-
-    with gr.Tab("④ 版本对比（A/B 实验 · 看表下结论）"):
-        gr.Markdown(
-            textwrap.dedent(
-                """
-                ### 📈 第四步：版本对比与工程决策（评测真正产生价值的地方）
-
-                单次跑分只能回答「这版几分」，**固定测试集做 A/B 版本对比，才能回答「我这次改代码到底有没有用、能不能上线」**。
-
-                | 对比项 | 配置 A（对照组） | 配置 B（实验组） |
-                |---|---|---|
-                | 检索策略 | `top-k = 1`（每次只取最相关 1 篇文档） | `top-k = 3`（每次最多取 3 篇文档） |
-                | 模拟场景 | 上下文省 Token，但可能漏掉分散在多篇文档里的要点 | 召回更全，但需观察是否混入无关文档拉低忠实度 |
-
-                **本页自动输出三层报告教你读表下结论**：
-                1. **第一层（整体均值表）**：一眼看 5 项指标的大盘涨跌方向（差值超过 `±0.02` 才标箭头，过滤微小浮点误差）。
-                2. **第二层（逐样本明细表）**：揪出哪条样本真正受益、哪条样本因“只命中 1 篇文档”稀释了涨幅、哪条是超纲拒答题。
-                3. **第三层（三步读表法与工程决策）**：用零抖动的规则指标锚定真伪提升，自动给出 **【推荐采纳 / 保留原配置 / 差异不显著】** 的明确结论。
-                """
-            )
-        )
-        cmp_choice = gr.Radio(
-            choices=["2 条样本（约 30 秒，仅正向题，最易看清检索增益）", "8 条样本（完整测试集，含正向覆盖 / 换问法 / 2 条超纲拒答负样本，样本更多均值更稳）"],
-            value="2 条样本（约 30 秒，仅正向题，最易看清检索增益）",
-            label="选择实验测试集规模",
-        )
-        cmp_btn = gr.Button("▶ 运行 A/B 实验并生成三层决策报告（top-k=1 vs top-k=3）", variant="primary")
-        cmp_md = gr.Markdown("点击上方按钮开始运行 `@experiment` 对比实验…")
-        cmp_log = gr.Textbox(
-            label="实验落盘产物（两份 ragas Experiment CSV 路径，可直接用 Excel 或编辑器查看原始列）",
-            lines=3,
-            interactive=False,
-        )
-        cmp_btn.click(run_ab, inputs=[cmp_choice], outputs=[cmp_md, cmp_log])
 
 if __name__ == "__main__":
     logging.getLogger("app").info(

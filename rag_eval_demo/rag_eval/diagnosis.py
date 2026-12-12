@@ -184,7 +184,7 @@ def diagnose_single_eval(
             )
         next_actions = [
             "可将该样本沉淀进黄金回归测试集（Golden Dataset），作为后续修改代码时的防退化基线。",
-            "单条通过不代表全局过关：继续前往 Tab ④ 用 @experiment 跑多样本 A/B 批量对比，验证统计稳定性。",
+            "单条通过不代表全局过关：继续前往 Tab ③ 用 @experiment 跑多样本 A/B 批量对比，验证统计稳定性。",
         ]
 
     return {

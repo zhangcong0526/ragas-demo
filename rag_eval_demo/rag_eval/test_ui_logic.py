@@ -22,7 +22,7 @@ async def main() -> None:
     for label, text in zip(("检索质量", "生成质量", "规则指标"), out2[:3]):
         print(f"[{label}] {str(text).splitlines()[0][:90]}")
 
-    print("\n=== run_ab（Tab④ 按钮） ===")
+    print("\n=== run_ab（Tab③ 按钮） ===")
     md, log = await app.run_ab("2 条样本（约 30 秒）")
     print(md[:520])
     print("\n实验文件:", log.replace("\n", " | "))
