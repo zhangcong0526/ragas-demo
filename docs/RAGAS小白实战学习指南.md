@@ -34,7 +34,7 @@
 | 字段名 | 中文含义 | 来源 | 哪些指标依赖它？ |
 | :--- | :--- | :--- | :--- |
 | `user_input` | 用户提出的问题 | 测试集预先写好 | `Context Precision`、`Context Recall`、`Faithfulness`、`Answer Relevancy` |
-| `retrieved_contexts` | 本次检索出的文档列表（`list[str]`） | RAG 检索器运行时返回 | `Context Precision`、`Context Recall`、`Faithfulness` |
+| `retrieved_contexts` | 本次检索出的文档列表（`list[str]`） | RAG 检索器运行时返回 | `Context Precision`、`Context Recall`、`Faithfulness`、`Answer Relevancy` |
 | `response` | RAG 生成的最终回答 | RAG 生成模型运行时返回 | `Faithfulness`、`Answer Relevancy`、`DiscreteMetric`、自定义规则指标 |
 | `reference` | 人工编写的标准参考答案 | 测试集预先写好 | **检索层专属**：`Context Precision`、`Context Recall`（没有它就无法衡量“该找的找回来没有”） |
 | `grading_notes` | 人工拆解的得分要点（如 `- 即兴发挥`） | 测试集预先写好 | `DiscreteMetric`（pass/fail 裁判）、`KeyPointCoverageMetric`（规则覆盖率） |
@@ -181,6 +181,6 @@ async def run_eval(row):
 按顺序做完下面 4 件事，你就真正掌握了 RAGAS 评测从入门到落地的全闭环：
 
 - [ ] **1. 界面开窍（10 分钟）**：启动 `app.py`，做完 Tab ① 顶部的 **实验 A（抓出检索 0.50 短板）、实验 B（看懂超纲良性 Fail）、实验 C（改标准看判分翻转）**。
-- [ ] **2. 读表拍板（5 分钟）**：在 Tab ③ 分别跑一次「2 条样本」和「8 条样本」的 A/B 对比，亲眼对比“纯正向样本”与“混入超纲负样本后均值被拉低”的差异。
+- [ ] **2. 读表拍板（5 分钟）**：在 Tab ③ 分别跑一次「2 条样本」和「9 条样本」的 A/B 对比，亲眼对比“小样本高均值”与“混入超纲负样本后均值被拉低”的差异（选中规模后，按钮上方会列出本次到底用哪几条样本）。
 - [ ] **3. 跑通代码（5 分钟）**：关掉网页或打开新终端，进入 `rag_eval_demo/rag_eval` 运行 `.\.venv\Scripts\python.exe evals.py`，打开生成的 `evals/experiments/*.csv` 和 `evals/logs/*.json` 查看原始落盘数据。
 - [ ] **4. 自己动手改一题（10 分钟 · 毕业考）**：打开 `rag.py` 往 `DOCUMENTS` 里加 2 句你自己熟悉的产品/制度说明，再在 `evals.py` 的 `DEFAULT_SAMPLES` 里加 1 道正向题和 1 道超纲题，重跑 `evals.py` 并根据结果写出你的诊断结论！

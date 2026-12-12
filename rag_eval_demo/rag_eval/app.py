@@ -192,11 +192,11 @@ BEGINNER_GUIDE_MD = textwrap.dedent(
 
     | 字段名（RAGAS 0.4 标准） | 大白话含义 | 谁产生的？ | 哪些指标必须用它？ |
     |---|---|---|---|
-    | `user_input` | 用户提的问题 | 测试集预先写好 | 四大分层指标全部需要 |
-    | `retrieved_contexts` | 本次检索出来的文档片段列表（`list[str]`） | RAG 检索器实时返回 | `Context Precision`、`Context Recall`、`Faithfulness` |
-    | `response` | RAG 最终生成的回答文本 | RAG 生成模型实时返回 | `Faithfulness`、`Answer Relevancy`、`DiscreteMetric`、规则指标 |
-    | `reference` | 人工编写的标准参考答案 | 测试集预先写好（成本最高） | `Context Precision`、`Context Recall`（没它就无法评估检索召回） |
-    | `grading_notes`（扩展） | 人工列出的评分得分点清单（如 `- 必须提即兴发挥`） | 测试集预先写好 | `DiscreteMetric`（pass/fail 裁判）、`KeyPointCoverageMetric`（规则门禁） |
+    | `user_input`（用户提问） | 用户提的问题 | 测试集预先写好 | 四大分层指标全部需要（`Context Precision`、`Context Recall`、`Faithfulness`、`Answer Relevancy`），裁判与规则指标也要用 |
+    | `retrieved_contexts`（检索上下文） | 本次检索出来的文档片段列表（`list[str]`） | RAG 检索器实时返回 | 四大分层指标同样全要（`Context Precision`、`Context Recall`、`Faithfulness`、`Answer Relevancy`） |
+    | `response`（回答） | RAG 最终生成的回答文本 | RAG 生成模型实时返回 | `Faithfulness`、`Answer Relevancy`、`DiscreteMetric`、规则指标 |
+    | `reference`（参考答案） | 人工编写的标准参考答案 | 测试集预先写好（成本最高） | `Context Precision`、`Context Recall`（没它就无法评估检索召回） |
+    | `grading_notes`（评分要点，扩展） | 人工列出的评分得分点清单（如 `- 必须提即兴发挥`） | 测试集预先写好 | `DiscreteMetric`（pass/fail 裁判）、`KeyPointCoverageMetric`（规则门禁） |
 
     ---
 
@@ -662,10 +662,30 @@ async def format_rule(answer: str, notes: str) -> str:
     return text
 
 
+def _ab_samples(choice: str):
+    """根据 Radio 选项返回参与 A/B 对比的样本（与 Tab③ 文案口径一致）"""
+    if "完整测试集" in str(choice):
+        return SAMPLE_CASES
+    # 小集：1 条正向覆盖题 + 1 条换问法题（最易看清 top-k 带来的检索增益）
+    return [SAMPLE_CASES[0], SAMPLE_CASES[3]]
+
+
+def ab_sample_preview(choice: str) -> str:
+    """Tab③：选中实验规模后，立刻列出该规模具体包含哪些样本（免 Key、即时）"""
+    samples = _ab_samples(choice)
+    rows = "\n".join(
+        f"| {i + 1} | {q} | {hint.split('→')[0].split('（')[0].strip()} |"
+        for i, (q, _n, _r, hint) in enumerate(samples)
+    )
+    return (
+        f"**📋 本次对比将使用这 {len(samples)} 条样本：**\n\n"
+        "| # | 问题 | 题型 |\n|---|---|---|\n" + rows
+    )
+
+
 async def run_ab(choice: str):
     """Tab③：跑 A/B 对比实验"""
-    use_all = str(choice).startswith("8")
-    samples = SAMPLE_CASES if use_all else [SAMPLE_CASES[0], SAMPLE_CASES[3]]
+    samples = _ab_samples(choice)
     try:
         out = await run_ab_comparison(llm, rag_client, samples)
     except Exception as e:
@@ -840,10 +860,12 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             )
         )
         cmp_choice = gr.Radio(
-            choices=["2 条样本（约 30 秒，仅正向题，最易看清检索增益）", "8 条样本（完整测试集，含正向覆盖 / 换问法 / 2 条超纲拒答负样本，样本更多均值更稳）"],
-            value="2 条样本（约 30 秒，仅正向题，最易看清检索增益）",
+            choices=["2 条样本（约 30 秒：1 条正向 + 1 条换问法，最易看清检索增益）", "9 条样本（完整测试集：正向 / 换问法 / 2 条超纲拒答负样本，样本更多均值更稳）"],
+            value="2 条样本（约 30 秒：1 条正向 + 1 条换问法，最易看清检索增益）",
             label="选择实验测试集规模",
         )
+        cmp_preview = gr.Markdown(ab_sample_preview("2 条样本（约 30 秒：1 条正向 + 1 条换问法，最易看清检索增益）"))
+        cmp_choice.change(ab_sample_preview, inputs=[cmp_choice], outputs=[cmp_preview])
         cmp_btn = gr.Button("▶ 运行 A/B 实验并生成三层决策报告（top-k=1 vs top-k=3）", variant="primary")
         cmp_md = gr.Markdown("点击上方按钮开始运行 `@experiment` 对比实验…")
         cmp_log = gr.Textbox(
