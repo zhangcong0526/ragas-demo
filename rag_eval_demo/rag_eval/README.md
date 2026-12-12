@@ -22,7 +22,7 @@ uv run python app.py
 
 浏览器会自动打开 `http://127.0.0.1:7860`（若端口被占用会自动顺延至 `7861`，以控制台输出为准）：
 - **Tab ⓪ 零基础入门**：一眼看懂 RAGAS `4+1` 输入字段、6 大指标速查表与 25 行最小代码。
-- **Tab ① 单条评测与分层诊断**：5 个必做动手实验 + `DiscreteMetric` 判分 + 四大分层指标 + 规则覆盖率 + **🩺 自动诊断结论卡** + **向量重排（Reranker）对照开关** + **相似度阈值过滤滑杆**。
+- **Tab ① 单条评测与分层诊断**：5 个必做动手实验 + `DiscreteMetric` 判分 + 四大分层指标 + 规则覆盖率 + **🩺 自动诊断结论卡** + **检索方式三选（关键词 / 向量语义 / 混合）** + **生成温度 temperature 滑杆** + **System Prompt 现场编辑** + **向量重排（Reranker）对照开关** + **相似度阈值过滤滑杆**。
 - **Tab ② 知识库与测试集设计**：5 条检索源文档与黄金测试集 `60% / 25% / 15%` 题型配比法；内置「**测试集覆盖度一键体检**」——逐条样本离线验证检索可达性 / 超纲拒答预期 / 文档覆盖矩阵（免 Key、毫秒级）。
 - **Tab ③ 版本对比（A/B 实验）**：`top-k=1` vs `top-k=3` 真实 `@experiment` 对比，自动输出**整体均值表 + 逐样本明细表 + 三步读表决策结论**。
 - **Tab ④ 关于本演示与面试备讲**：技术栈对照与 7 个高频追问参考话术。
@@ -64,8 +64,8 @@ DASHSCOPE_API_KEY=sk-xxxxxxxxxxxxxxxx
 rag_eval/
 ├── app.py                # Gradio 交互学习与演示界面（Tab⓪~Tab④）
 ├── evals.py              # 最小命令行评测闭环：Dataset + DiscreteMetric + 规则指标 + @experiment
-├── rag.py                # 被测 RAG 系统：5 条拉格音乐知识库 + 关键词检索 + UTF-8 JSON Trace 落盘
-├── metrics_layer.py      # RAGAS 0.4 原生四指标异步并发评测 + 百炼/本地 BGE 嵌入封装 + 0 分解析重试
+├── rag.py                # 被测 RAG 系统：5 条拉格音乐知识库 + 检索方式三选（关键词/向量语义/混合）+ 可调 temperature + UTF-8 JSON Trace 落盘
+├── metrics_layer.py      # RAGAS 0.4 原生四指标异步并发评测 + 百炼/本地 BGE 嵌入封装（供相关性/重排/向量检索共用）+ 0 分解析重试
 ├── metrics_custom.py     # 自定义确定性指标 KeyPointCoverageMetric（继承 BaseMetric，零成本门禁）
 ├── diagnosis.py          # 评测结果解读与工程结论引擎（6 类单条故障画像 + A/B 明细拆解与三步决策）
 ├── compare_versions.py   # A/B 实验编排：同一测试集对比 top-k=1 与 top-k=3 并落盘 CSV
