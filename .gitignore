@@ -1,0 +1,25 @@
+# ===== 密钥与配置（严禁提交）=====
+.env
+*.env
+!.env.example
+
+# ===== Python 虚拟环境 =====
+.venv/
+venv/
+
+# ===== Python 缓存 =====
+__pycache__/
+*.py[cod]
+
+# ===== 评测运行产物（每次运行自动重新生成）=====
+**/evals/logs/
+**/evals/experiments/
+**/evals/datasets/
+**/logs/
+*.egg-info/
+
+# ===== IDE / 系统文件 =====
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store

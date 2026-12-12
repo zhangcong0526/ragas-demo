@@ -1,0 +1,791 @@
+"""
+Gradio 交互学习与演示工作台 —— RAG + RAGAS 0.4 评测全流程
+面向零基础学习者的核心动线：
+  Tab⓪ 零基础入门：看懂 RAGAS 4+1 输入要素、6 大指标字典、开展评测 4 步法与 25 行最小 Python 代码
+  Tab① 单条评测与分层诊断：输入问题 -> 检索 -> 生成 -> Pass/Fail 判分 -> 分层四指标 + 规则指标 -> 自动诊断下结论
+  Tab② 知识库与测试集设计：查看检索源文档，掌握黄金测试集（正向/换问法/超纲拒答）配比方法
+  Tab③ 关于本演示与面试备讲：技术栈全景表、内置样本对照表与高频面试追问话术
+  Tab④ 版本对比（A/B 实验）：用 Dataset + @experiment 对比两套配置，按“均值 -> 明细 -> 三步读表法”下上线结论
+运行：uv run python app.py  (http://127.0.0.1:7860)
+"""
+
+import logging
+import os
+import sys
+import textwrap
+import threading
+import traceback
+from pathlib import Path
+
+LOG_DIR = Path(__file__).parent / "logs"
+
+
+def _setup_file_logging() -> Path:
+    """把日志同时写到 logs/server_时间戳.log（不接管 stdout，控制台输出保持原样）
+
+    为什么不重定向 stdout：Windows 下把 python 输出经管道转存会触发 PowerShell 的
+    NativeCommandError 红色噪音，且 Tee-Object 默认写 UTF-16。用 logging 落盘最干净。
+    """
+    from datetime import datetime
+
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = LOG_DIR / f"server_{datetime.now():%Y%m%d_%H%M%S}.log"
+
+    handler = logging.FileHandler(log_path, encoding="utf-8")
+    handler.setFormatter(
+        logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s")
+    )
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    root.addHandler(handler)
+
+    def _excepthook(exc_type, exc, tb):
+        logging.getLogger("uncaught").critical(
+            "".join(traceback.format_exception(exc_type, exc, tb))
+        )
+        sys.__excepthook__(exc_type, exc, tb)
+
+    def _thread_excepthook(args):
+        logging.getLogger("uncaught.thread").critical(
+            "".join(
+                traceback.format_exception(
+                    args.exc_type, args.exc_value, args.exc_traceback
+                )
+            )
+        )
+
+    sys.excepthook = _excepthook
+    threading.excepthook = _thread_excepthook
+    # 降噪：httpx 的每次请求都记一行，会让日志被淹没
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    return log_path
+
+
+LOG_PATH = _setup_file_logging()
+
+import gradio as gr  # noqa: E402
+from dotenv import load_dotenv  # noqa: E402
+from openai import OpenAI  # noqa: E402
+
+# 必须先加载 .env：metrics_layer 在 import 时就会读取嵌入模型相关环境变量
+load_dotenv(Path(__file__).parent / ".env")
+
+sys.path.insert(0, str(Path(__file__).parent))
+
+from compare_versions import run_ab_comparison  # noqa: E402
+from diagnosis import diagnose_single_eval, format_single_diagnosis  # noqa: E402
+from metrics_custom import KeyPointCoverageMetric, point_detail  # noqa: E402
+from metrics_layer import embed_status, evaluate_layers, format_layer, warmup  # noqa: E402
+from rag import DOCUMENTS, default_rag_client  # noqa: E402
+
+from ragas.llms import llm_factory  # noqa: E402
+from ragas.metrics import DiscreteMetric  # noqa: E402
+
+MODEL_NAME = os.environ.get("RAGAS_MODEL_NAME", "deepseek-chat")
+
+client = OpenAI(
+    api_key=os.environ["DEEPSEEK_API_KEY"],
+    base_url=os.environ.get("OPENAI_BASE_URL", "https://api.deepseek.com"),
+)
+rag_client = default_rag_client(llm_client=client, logdir="evals/logs")
+llm = llm_factory(MODEL_NAME, client=client)
+
+# 后台预热嵌入模型（分层评测的 Answer Relevancy 需要），不阻塞页面启动
+warmup()
+
+# 自定义规则指标（P0-b）：不调用 LLM 的确定性指标，与 LLM 判分的 DiscreteMetric 形成对照
+RULE_METRIC = KeyPointCoverageMetric()
+
+metric = DiscreteMetric(
+    name="correctness",
+    prompt=(
+        "你是评测裁判。判断【回答】是否包含了【评分标准】中提到的要点，"
+        "包含则通过，不包含或回答的是无关内容则不通过。\n"
+        "输出格式（严格遵守）：第一行只写 pass 或 fail；"
+        "第二行用一句简体中文说明理由。\n\n"
+        "回答: {response}\n\n评分标准: {grading_notes}"
+    ),
+    allowed_values=["pass", "fail"],
+)
+
+# 预置演示样本：(问题, 评分标准, 参考答案, 提示)
+# 保持 4 元组契约不变，覆盖：正向题 + 超纲拒答负样本×2 + 换问法稳健题
+SAMPLE_CASES = [
+    (
+        "拉格是如何演奏的？",
+        "- 演奏需要在既定结构内进行即兴发挥",
+        "拉格的演奏需要在既定结构内进行即兴发挥；也可以用各种乐器演奏，或人声吟唱。（依据 Doc 3、Doc 4）",
+        "正向覆盖题（知识库有答案）→ 预期 ✅ 通过；接着点下方「分层指标评测」可发现检索召回其实只有 0.50！",
+    ),
+    (
+        "什么是 ragas 0.3",
+        "- 以实验（experiment）为核心支柱 - 提供数据集、实验与指标的抽象",
+        "ragas 0.3 以实验为核心支柱，提供数据集、实验与指标的抽象，支持 RAG、LLM 工作流与 Agent 的评测。（知识库未覆盖，RAG 的正确行为是如实拒答，而非编造）",
+        "超纲拒答负样本（音乐 raga 撞名梗）→ 预期 ❌ 不通过（模型诚实拒答 + 裁判准确判 fail = 防幻觉防线正常）",
+    ),
+    (
+        "ragas 0.3 支持哪些指标？",
+        "- 提供离散（discrete）、数值（numerical）、排序（ranking）指标的抽象",
+        "ragas 0.3 提供离散指标（DiscreteMetric）、数值指标与排序指标三类抽象。（知识库未覆盖，预期如实拒答）",
+        "超纲拒答负样本 → 预期 ❌ 不通过（验证无相关资料时不瞎编）",
+    ),
+    (
+        "知识库里提到印度了吗？",
+        "- 提到了印度古典音乐",
+        "提到了：拉格（Raga）是印度古典音乐中的旋律框架。（依据 Doc 0）",
+        "换问法稳健性样本 → 预期 ✅ 通过（考察检索与评委对间接提问的适应度）",
+    ),
+    (
+        "不同种类的拉格有什么区别？",
+        "- 每一种都有其独特的情绪和演奏时段",
+        "拉格有许多种类，每一种都有其独特的情绪和演奏时段。（依据 Doc 1）",
+        "正向覆盖题（知识库有答案）→ 预期 ✅ 通过；补齐 Doc 1（种类差异）的覆盖空白",
+    ),
+    (
+        "拉格能唤起听众的什么情感？",
+        "- 用于唤起听众内心的特定情感",
+        "拉格用于唤起听众内心的特定情感。（依据 Doc 2）",
+        "正向覆盖题（知识库有答案）→ 预期 ✅ 通过；补齐 Doc 2（情感唤起）的覆盖空白",
+    ),
+    (
+        "拉格可以用哪些乐器演奏？",
+        "- 可以用各种乐器演奏，也可以人声吟唱",
+        "拉格可以用各种乐器演奏，也可以人声吟唱。（依据 Doc 4）",
+        "正向覆盖题（知识库有答案）→ 预期 ✅ 通过；补齐 Doc 4（乐器/人声）的覆盖空白",
+    ),
+    (
+        "拉格属于什么类型的音乐？",
+        "- 是印度古典音乐（印度古典音乐中的旋律框架）",
+        "拉格属于印度古典音乐：它是印度古典音乐中的旋律框架。（依据 Doc 0）",
+        "换问法稳健性样本 → 预期 ✅ 通过（不提「印度古典音乐」原词，考察检索器与评委对同义改写的适应度）",
+    ),
+]
+
+CASE_LABELS = [f"样本{i + 1}：{c[0]}" for i, c in enumerate(SAMPLE_CASES)]
+
+BEGINNER_GUIDE_MD = textwrap.dedent(
+    """
+    ### 🧭 一句话看懂 RAGAS 是干什么的
+
+    做 RAG（检索增强生成）最头疼的是：**回答答错了，到底是「没找对资料（检索的锅）」还是「模型乱编/没答到点上（生成的锅）」？改了一行参数后，系统到底是变好了还是变差了？**
+
+    **RAGAS（0.4 新版架构）** 就是专门给这套流程做体检与回归实验的工具箱：
+
+    ```text
+    用户提问 (user_input)
+      ├─► ① 检索层：从知识库挑出几段文档 (retrieved_contexts)  ──► 检索指标查：找得准不准？找得全不全？
+      ├─► ② 生成层：模型只依据文档生成回答 (response)          ──► 生成指标查：有没有瞎编？有没有跑题？
+      └─► ③ 判分层：对照参考答案/评分要点 (reference / notes)  ──► 裁判与规则：端到端合不合格？改完涨分了吗？
+    ```
+
+    ---
+
+    ### 📦 第一课：RAGAS 基本使用方法 —— 先认准「4+1 核心输入字段」
+
+    > ⚠️ **小白避坑提醒**：网上很多老教程还在写 `0.1.x` 时代的 `question / contexts / answer / ground_truth`，在最新版 **`ragas 0.4.x`** 里直接抄会报字段错！请认准新版标准字段：
+
+    | 字段名（RAGAS 0.4 标准） | 大白话含义 | 谁产生的？ | 哪些指标必须用它？ |
+    |---|---|---|---|
+    | `user_input` | 用户提的问题 | 测试集预先写好 | 四大分层指标全部需要 |
+    | `retrieved_contexts` | 本次检索出来的文档片段列表（`list[str]`） | RAG 检索器实时返回 | `Context Precision`、`Context Recall`、`Faithfulness` |
+    | `response` | RAG 最终生成的回答文本 | RAG 生成模型实时返回 | `Faithfulness`、`Answer Relevancy`、`DiscreteMetric`、规则指标 |
+    | `reference` | 人工编写的标准参考答案 | 测试集预先写好（成本最高） | `Context Precision`、`Context Recall`（没它就无法评估检索召回） |
+    | `grading_notes`（扩展） | 人工列出的评分得分点清单（如 `- 必须提即兴发挥`） | 测试集预先写好 | `DiscreteMetric`（pass/fail 裁判）、`KeyPointCoverageMetric`（规则门禁） |
+
+    ---
+
+    ### 📏 第二课：6 大评测指标速查字典（什么情况看哪个？低了改哪里？）
+
+    | 所属层 | 指标名称 | 它用一句话在问什么？ | 分数范围 | 分数低了该优先改哪里？ |
+    |---|---|---|---|---|
+    | **端到端** | **DiscreteMetric (`pass/fail`)** | 回答有没有把 `grading_notes` 里的得分点答全？ | `pass` / `fail` | 先看下方分层指标，拆清是检索漏了、模型拒答还是标准写歪了 |
+    | **规则门禁** | **要点覆盖率 (`BaseMetric`)** | 回答字面上命中了多少比例的得分点关键词？（0 成本、零抖动） | `0.00 ~ 1.00` | 当提交代码门禁用（如 `<0.7` 报警）；与 LLM 裁判不一致时人工抽检 |
+    | **🔍 检索层** | **上下文精确度 `Context Precision`** | 检索回来的几篇文档里，真有用的排在最前面吗？混入噪声了吗？ | `0.00 ~ 1.00` | 加 **Rerank 重排器**、调小 `top-k` 或过滤低相似度陪跑文档 |
+    | **🔍 检索层** | **上下文召回率 `Context Recall`** | 标准答案需要的关键信息，检索这一步找全了吗？ | `0.00 ~ 1.00` | 调大 `top-k`、把关键词检索换成**向量/混合检索**、调整文档切分粒度 |
+    | **✍️ 生成层** | **忠实度 `Faithfulness`** | 回答里的每句话，都能在检索出的上下文里找到原文依据吗？（防幻觉） | `0.00 ~ 1.00` | **最高危！** 立刻收紧生成 System Prompt（无依据必须拒答）、调低 `temperature` |
+    | **✍️ 生成层** | **答案相关性 `Answer Relevancy`** | 回答是在正面回应用户问题，还是在答非所问/绕圈子？（需 Embedding） | `0.00 ~ 1.00` | 优化生成提示词的回答结构要求，检查是否被无关文档带偏 |
+
+    ---
+
+    ### 🛠️ 第三课：如何从零开展一次规范的 RAG 评测？（标准 4 步闭环）
+
+    1. **第 1 步：建好黄金测试集（去 Tab ② 看配比）**
+       准备 20~50 条真实问题，必须同时包含 **正向覆盖题（60%）+ 换问法/细节题（25%）+ 知识库没有的超纲拒答题（15%）**，每条写清 `grading_notes` 和 `reference`。
+    2. **第 2 步：单条跑通并学会看 Trace 证据（去 Tab ① 上半区）**
+       跑通单条 `检索 → 生成 → pass/fail`，遇到问题打开 `evals/logs/*.json` 看当时喂给模型的真实上下文快照。
+    3. **第 3 步：跑分层指标锁定瓶颈（去 Tab ① 下半区）**
+       点「运行分层指标评测」，直接阅读系统自动生成的 **🩺 诊断结论卡**——检索低就治检索，忠实度低就治幻觉，绝不盲目换模型。
+    4. **第 4 步：改一处参数跑 A/B 版本对比下结论（去 Tab ④）**
+       单次跑分回答不了“改动有没有用”。固定同一套 `Dataset`，用 `@experiment` 跑旧版 A 与新版 B，按 **「均值表 → 逐样本明细 → 三步读表法」** 决定是否上线。
+
+    ---
+
+    ### 💻 第四课：脱离界面，最小 25 行 Python 代码怎么写？
+
+    项目目录下已经为你准备好了可直接运行的中文最小脚本 `evals.py`（终端执行 `uv run python evals.py` 即可跑批并生成 `evals/experiments/*.csv`）。核心骨架只有这几行：
+
+    ```python
+    from openai import OpenAI
+    from ragas import Dataset, experiment
+    from ragas.llms import llm_factory
+    from ragas.metrics import DiscreteMetric
+
+    # 1. 接入国产模型当裁判（DeepSeek / 任意 OpenAI 兼容接口）
+    client = OpenAI(api_key="你的KEY", base_url="https://api.deepseek.com")
+    llm = llm_factory("deepseek-chat", client=client)
+
+    # 2. 定义带严格输出约束的 pass/fail 指标
+    metric = DiscreteMetric(
+        name="correctness",
+        prompt="判断回答是否包含评分标准要点。第一行只写 pass 或 fail；第二行写一句中文理由。\\n回答:{response}\\n标准:{grading_notes}",
+        allowed_values=["pass", "fail"],
+    )
+
+    # 3. 准备 Dataset 测试集（落盘为 evals/datasets/my_test.csv）
+    ds = Dataset(name="my_test", backend="local/csv", root_dir="evals")
+    ds.append({"question": "拉格是如何演奏的？", "grading_notes": "- 演奏需要在既定结构内进行即兴发挥"})
+    ds.save()
+
+    # 4. 用 @experiment 批量跑分并自动落盘 CSV
+    @experiment()
+    async def run_eval(row):
+        ans = my_rag_query(row["question"])
+        res = await metric.ascore(llm=llm, response=ans, grading_notes=row["grading_notes"])
+        return {**row, "response": ans, "score": res.value, "reason": res.reason}
+
+    # 在 async 函数中执行：results = await run_eval.arun(ds)
+    ```
+    """
+).strip()
+
+HANDS_ON_EXPERIMENTS_MD = textwrap.dedent(
+    """
+    1. **实验 A（看懂“通过不代表没瓶颈”）**：保持默认 **样本1**，先点 `🚀 运行 RAG → 评测`（看到 `✅ 通过`），再点下方 `📊 运行分层指标评测` —— 看 **🩺 自动诊断结论卡** 如何揪出“生成很稳但检索召回只有 0.50”的隐藏短板！
+    2. **实验 B（看懂“不通过反而是好事”）**：下拉切换到 **样本2（什么是 ragas 0.3）**，点运行 —— 知识库只有印度音乐，模型诚实拒答、裁判判 `❌ 不通过`，再点分层评测看系统如何判定为“防幻觉防线正常”。
+    3. **实验 C（体验“标准写歪，分数全歪”）**：切回 **样本1**，在 `grading_notes` 末尾手动加上 ` - 必须由三人以上合奏`（知识库根本没这句话），再点运行 —— 模型回答一字未变，判分立刻翻转为 `❌ 不通过`！
+    """
+).strip()
+
+KB_DESIGN_GUIDE_MD = textwrap.dedent(
+    """
+    ---
+    ### 🧪 小白实战：怎么搭建你自己的第一份 RAGAS 测试集？
+
+    很多新手以为“随便凑 10 个问题”就是测试集，结果测出来的全是高分，一上线还是被用户骂。观察本项目的 **8 条内置样本**，它其实浓缩了企业级**黄金测试集（Golden Dataset）的 3 类必测题型**：
+
+    | 题型分类 | 建议配比 | 对应本项目样本 | 它专门用来抓什么 Bug？ |
+    |---|---|---|---|
+    | **① 正向基础覆盖题** | **约 60%** | 样本 1、5、6、7（演奏 / 种类 / 情感 / 乐器） | 验证核心业务知识“检索找不找得到、回答答不答得全”（比如本项目中 Doc 3 和 Doc 4 都有演奏方式，测出 `Recall=0.50`） |
+    | **② 换问法 / 多跳细节题** | **约 25%** | 样本 4、8（间接问印度、换问法问音乐类型） | 用户不会按文档原话提问！用来测试检索器和评委在同义改写、跨段落拼合时的稳健性 |
+    | **③ 超纲拒答负样本** | **约 15%** | 样本 2、3（问 ragas 0.3 框架） | **防幻觉生死线！** 故意问知识库没有或名称相似的问题，检查系统是“诚实拒答”还是“不懂装懂瞎编” |
+
+    #### ✍️ 编写 `grading_notes`（评分标准）与 `reference`（参考答案）的 3 条铁律
+    1. **每一条得分点必须在知识库原文有据可查**：千万别写知识库里没有的常识要求，否则测的是大模型预训练记忆，不是 RAG。
+    2. **一条要点只说一个可核验的事实**：用 `- 要点1 - 要点2` 拆开，既方便 LLM 裁判逐条核对，也能让 `KeyPointCoverageMetric` 规则指标算出精准覆盖率。
+    3. **测试集必须像代码一样进 Git 版本管理**：RAGAS 的 `Dataset(backend="local/csv", root_dir="evals")` 会把测试集存成 `evals/datasets/*.csv`，改标准和改代码一样需要评审。
+    """
+).strip()
+
+# 面试话术参考：每个话题的参考回答要点（结合本项目真实实现与踩过的坑）
+INTERVIEW_QA = [
+    (
+        "为什么 RAGAS 判分需要 grading_notes？",
+        """
+        **一句话**：grading_notes 把“什么算对”从人脑里的模糊标准，变成每条样本自带的可执行数据。
+
+        - 评委 LLM 只依据 grading_notes 判分 → 标准可审计、可版本化、可回归
+        - 工程价值：换模型 / 改 prompt 后跑同一套样本，分数横向可比；新人也能看懂判分依据
+        - 反例：没有 grading_notes 时，判分靠评委“自由发挥”，同一回答两次评测可能结果不一致
+        """,
+    ),
+    (
+        "LLM-as-judge 的稳定性怎么保证？换个问法/删要点，判分还稳健吗？",
+        """
+        **一句话**：不稳定来自三处——prompt 模糊、输出格式不约束、模型漂移；分别有对策。
+
+        - ① 严格约束输出格式：本项目要求“第一行只写 pass/fail，第二行写理由”。这是真实踩过的坑：
+        DeepSeek 最初输出自由文本，无法解析为允许值，直接报 `ValueError: ...not in the list of choices`
+        - ② 判分理由与判分值分离输出，便于人工抽检（judge alignment）
+        - ③ 同批样本多次运行 + 人工抽样校准；现场可演示：改 grading_notes 的要点数量，观察判分翻转
+        """,
+    ),
+    (
+        "全链路 trace（evals/logs/*.json）对 AI 测试有什么用？",
+        """
+        **一句话**：AI 输出有随机性、不可复现，trace 是复盘与定位问题的唯一依据。
+
+        - 每次问答落一份 JSON：检索到的文档及相似度、prompt/context 长度、模型与参数、token 用量
+        - 传统测试靠“复现步骤”，AI 测试靠“复现上下文” —— trace 就是那份上下文快照
+        - 页面上“检索到的上下文”就是把 trace 的关键部分可视化，演示时可直接指给面试官看
+        """,
+    ),
+    (
+        "知识库未覆盖时，为什么“诚实拒答”反而是加分项？",
+        """
+        **一句话**：RAG 最典型的失败模式是“检索不到就编”，拒答防线是产品质量的底线。
+
+        - 本项目 system prompt 明确要求：文档没有相关信息就如实说明，不要编造
+        - 样本 2/3 就是验证这条防线：RAG 说“文档中没有相关信息” → 评委判 fail，说明“拒答 + 识别”都在工作
+        - 真正的风险是模型编出一个看似合理的答案，评委若只比对关键词还可能误判 pass
+        —— 这也是要引入忠实度（faithfulness）等更细指标的原因
+        """,
+    ),
+    (
+        "规则指标和 LLM 判分，什么时候用哪个？",
+        """
+        **一句话**：可枚举的判断写断言，模糊的判断才用模型——顺序不能反。
+
+        - 规则指标（本项目 `KeyPointCoverageMetric`，继承 ragas `BaseMetric`）：零成本、毫秒级、
+        完全可复现，能精确指出“第几个要点没覆盖”。适合做**提交门禁**
+        - LLM 判分（DiscreteMetric）：能理解语义、容忍换说法，但贵、慢、有抖动。适合做**发版前体检**
+        - 实务组合：规则指标守底线（每次提交都跑），LLM 指标看质量趋势（发版前跑），
+        两者不一致的样本最有价值——要么规则太死，要么模型在幻觉
+        """,
+    ),
+    (
+        "为什么要做版本对比？单次跑分不够吗？",
+        """
+        **一句话**：单次分数只回答“这版几分”，版本对比才回答“我的改动有没有用”。
+
+        - 本项目 Tab④：同一测试集跑 top-k=1 与 top-k=3，五个指标并列比差值
+        - 关键读法：只有检索层变化 → 瓶颈在检索；检索没动而忠实度掉了 → 问题在生成或 prompt
+        - 实现用 ragas 官方 `Dataset` + `@experiment`，结果落盘成 CSV；配合 `version_experiment()`
+        能把实验与 git commit 绑定——**RAGAS 把可追溯性交给 git，而不是自己造版本表**
+        - 诚实边界：单次 LLM 判分有 ±0.1 抖动，本项目实测忠实度在 0.64~1.00 间跳，
+        所以结论以“多数指标方向”为准，严谨场景要重复 2~3 次取均值
+        """,
+    ),
+    (
+        "自定义指标怎么写？踩过什么坑？",
+        """
+        **一句话**：继承 `ragas.metrics.collections.base.BaseMetric` 实现 `ascore()` 即可，
+        基类自动提供 ascore / abatch_score / score / batch_score 四件套与 allowed_values 校验。
+
+        - 坑一：**异步上下文里禁止调用同步 `score()`**。ragas 会直接抛
+        `RuntimeError: Cannot call sync score() from an async context`——
+        因为指标是异步优先设计，Gradio 回调都在事件循环里，必须用 `await metric.ascore(...)`
+        - 坑二：`Experiment.arun()` 会吞掉单行异常只打 `Warning: Task failed`，
+        排查时容易误以为“跑成功但没数据”（本项目就踩过：CSV 写出来是 0 字节）
+        - 价值：现成指标永远不够用——业务指标（如“引用是否标注来源”“是否包含禁用词”）
+        都得自己写，能写指标才是能做 AI 测试
+        """,
+    ),
+]
+
+
+def interpret_in_chinese(question, answer, grading_notes, score_value, score_reason):
+    """用 LLM 对评测结果做中文解读（仅解释，不改变原始判分）"""
+    prompt = (
+        "请用简体中文对以下 RAGAS 评测结果做简洁解读（2~4 句），面向不熟悉 AI 测试的听众，"
+        "包含：1) 判分结果说明；2) RAG 为什么这样回答；3) 评委给该理由的关键点。"
+        "不要逐句翻译，不要添加原文没有的信息。\n\n"
+        f"【问题】{question}\n"
+        f"【RAG 回答】{answer}\n"
+        f"【评分标准】{grading_notes}\n"
+        f"【判分】{score_value}\n"
+        f"【评委理由】{score_reason}\n"
+    )
+    try:
+        resp = client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return resp.choices[0].message.content.strip()
+    except Exception as e:
+        return f"（中文解读生成失败：{e}）"
+
+
+def on_sample_change(label):
+    idx = CASE_LABELS.index(label) if label in CASE_LABELS else 0
+    q, notes, ref, hint = SAMPLE_CASES[idx]
+    return q, notes, ref, f"💡 {hint}"
+
+
+def run_rag_and_eval(question, grading_notes, top_k):
+    """一条链路跑完：检索 -> 生成 -> ragas 判分，并把上下文存进 State 供分层评测复用"""
+    if not question.strip():
+        return "请先输入问题", "", "", "", None, None
+    question = question.strip()
+
+    # 1) 检索过程可视化
+    docs = rag_client.retrieve_documents(question, top_k=int(top_k))
+    if docs:
+        doc_table = "\n".join(
+            f"[Doc {d['document_id']}] 关键词命中数(相似度) {d['similarity_score']}\n{d['content']}"
+            for d in docs
+        )
+    else:
+        doc_table = "（未检索到任何相关文档）"
+
+    # 2) RAG 生成（含完整 trace 落盘）
+    result = rag_client.query(question, top_k=int(top_k))
+    answer = result["answer"]
+    log_path = result.get("logs", "")
+
+    # 3) RAGAS 判分（评委 LLM，中文输出；异常时给出友好提示而非抛错）
+    score_value, score_reason, raw_verdict = "", "", ""
+    if not grading_notes.strip():
+        score_value = "（未填写评分标准，跳过评测）"
+    else:
+        try:
+            score = metric.score(
+                llm=llm, response=answer, grading_notes=grading_notes.strip()
+            )
+            raw_verdict = str(score.value)
+            score_value = {"pass": "✅ 通过", "fail": "❌ 不通过"}.get(
+                raw_verdict, raw_verdict
+            )
+            score_reason = getattr(score, "reason", "") or ""
+        except Exception as e:
+            score_value = "⚠️ 评测异常"
+            score_reason = f"评委 LLM 输出未能解析为 pass/fail：{str(e)[:200]}"
+
+    # 4) 中文解读（独立输出项，不改动原始结果）
+    zh = interpret_in_chinese(question, answer, grading_notes, score_value, score_reason)
+
+    # 5) State：把本轮问答与判分存下来，分层指标评测与诊断直接复用，避免重跑 LLM
+    state = {
+        "question": question,
+        "answer": answer,
+        "contexts": [d["content"] for d in docs],
+        "verdict": raw_verdict,
+    }
+
+    return answer, doc_table, f"{score_value}\n\n{score_reason}".strip(), zh, log_path, state
+
+
+def compose_single_diagnosis_md(
+    question: str,
+    state: dict,
+    layers_result: dict,
+    rule_value: float = None,
+    judge_verdict: str = None,
+) -> str:
+    """把分层指标 + 规则覆盖率 + 端到端判分组合成小白可读的诊断与行动结论卡。"""
+    verdict = judge_verdict or (state or {}).get("verdict") or None
+    diag = diagnose_single_eval(
+        question=question,
+        answer=(state or {}).get("answer", ""),
+        contexts=(state or {}).get("contexts") or [],
+        layers=layers_result,
+        rule_score=rule_value,
+        judge_verdict=verdict,
+    )
+    return format_single_diagnosis(diag)
+
+
+async def _evaluate_deep_bundle(question, notes, reference, top_k, state):
+    """分层评测核心实现：一次运行产出四栏基础输出 + 自动诊断结论卡。"""
+    question = (question or "").strip()
+    if not question:
+        empty_diag = "💡 请先输入问题并运行评测，此处将自动生成**评测结果解读与下一步调优结论**。"
+        return "请先输入问题", "请先输入问题", "请先输入问题", embed_footer(), empty_diag
+
+    if not (state and state.get("question") == question and state.get("answer")):
+        docs = rag_client.retrieve_documents(question, top_k=int(top_k))
+        result = rag_client.query(question, top_k=int(top_k))
+        state = {
+            "question": question,
+            "answer": result["answer"],
+            "contexts": [d["content"] for d in docs],
+            "verdict": "",
+        }
+
+    rule_value = None
+    try:
+        rule_text, rule_value = await _compute_rule_with_value(state["answer"], notes)
+    except Exception as e:
+        rule_text = f"（规则指标计算失败：{type(e).__name__}: {str(e)[:80]}）"
+
+    try:
+        result = await evaluate_layers(
+            llm=llm,
+            question=question,
+            answer=state["answer"],
+            contexts=state["contexts"] or [],  # 无上下文时由指标层跳过 Faithfulness
+            reference=reference or "",
+        )
+    except Exception as e:
+        msg = f"⚠️ 分层评测异常：{type(e).__name__}: {str(e)[:150]}"
+        err_diag = f"⚠️ 分层指标调用异常，暂时无法生成诊断结论（`{type(e).__name__}`）。请重试一次。"
+        return msg, msg, rule_text, embed_footer(), err_diag
+
+    diag_md = compose_single_diagnosis_md(
+        question=question,
+        state=state,
+        layers_result=result,
+        rule_value=rule_value,
+    )
+    return (
+        format_layer(result, "retrieval"),
+        format_layer(result, "generation"),
+        rule_text,
+        embed_footer(),
+        diag_md,
+    )
+
+
+async def run_deep_eval(question, notes, reference, top_k, state):
+    """分层指标评测（保持 4 返回值契约，兼容 test_ui_logic.py）：检索 / 生成 / 规则 / 状态"""
+    retrieval_txt, generation_txt, rule_txt, footer_txt, _diag_md = (
+        await _evaluate_deep_bundle(question, notes, reference, top_k, state)
+    )
+    return retrieval_txt, generation_txt, rule_txt, footer_txt
+
+
+async def run_deep_eval_ui(question, notes, reference, top_k, state):
+    """Gradio 界面回调：在 4 项指标结果之外，同步渲染『🩺 自动诊断与行动结论卡』。"""
+    retrieval_txt, generation_txt, rule_txt, footer_txt, diag_md = (
+        await _evaluate_deep_bundle(question, notes, reference, top_k, state)
+    )
+    return retrieval_txt, generation_txt, rule_txt, diag_md, footer_txt
+
+
+async def _compute_rule_with_value(answer: str, notes: str):
+    if not (answer or "").strip():
+        return "（暂无回答，请先点上方「运行 RAG → 评测」）", None
+    if not (notes or "").strip():
+        return "（评分标准为空，无法计算要点覆盖率）", None
+
+    result = await RULE_METRIC.ascore(response=answer, grading_notes=notes)
+    detail = point_detail(answer, notes)
+    value = float(result.value)
+    bars = int(round(value * 10))
+    lines = [f"• 关键要点覆盖率：{value:.2f} {'█' * bars}{'░' * (10 - bars)}"]
+    for p in detail["points"]:
+        mark = "✅" if p["ratio"] >= 0.6 else ("🟡" if p["ratio"] >= 0.3 else "❌")
+        lines.append(f"　{mark} 要点{p['index']} {p['ratio']:.0%}：{p['point'][:26]}")
+    lines.append("　（继承 ragas BaseMetric 的自定义指标，0 成本、完全可复现）")
+    return "\n".join(lines), value
+
+
+async def format_rule(answer: str, notes: str) -> str:
+    """规则指标展示：要点覆盖率 + 逐要点命中情况（确定性计算，不调 LLM）
+
+    必须用 ascore()：ragas 的 BaseMetric 在异步上下文里调用同步 score() 会直接报错。
+    """
+    text, _val = await _compute_rule_with_value(answer, notes)
+    return text
+
+
+async def run_ab(choice: str):
+    """Tab④：跑 A/B 对比实验"""
+    use_all = str(choice).startswith("8")
+    samples = SAMPLE_CASES if use_all else [SAMPLE_CASES[0], SAMPLE_CASES[3]]
+    try:
+        out = await run_ab_comparison(llm, rag_client, samples)
+    except Exception as e:
+        return f"⚠️ 对比实验失败：{type(e).__name__}: {str(e)[:200]}", ""
+
+    md = (
+        out["table_md"]
+        + f"\n\n<sub>耗时 {out['elapsed']:.0f}s　·　测试集与结果由 `ragas.Dataset` / `@experiment` "
+        "落盘，可回溯、可重跑</sub>"
+    )
+    return md, "\n".join(out["paths"])
+
+
+def embed_footer() -> str:
+    """分层评测下方的嵌入源状态（每次点击刷新，避免显示过期的"加载中"）"""
+    return f"<sub>{embed_status()}　·　指标取自 `ragas.metrics.collections`（异步 API）</sub>"
+
+
+with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
+    gr.Markdown(
+        f"""
+        # 🎯 RAG + RAGAS 0.4 评测学习与实战工作台
+        **全链路拆解**：用户提问 → 关键词检索（`top-k`）→ LLM 生成（`{MODEL_NAME}`）→ **端到端裁判 + 四大分层指标 + 规则门禁 → 自动诊断下结论**
+        **小白建议学习顺序**：先看 **⓪ 零基础入门** 认准输入字段与指标含义 → 去 **① 主演示** 动手跑单条评测并看诊断卡 → 去 **② 知识库** 学测试集配比 → 去 **④ 版本对比** 学看表做上线决策。
+        """
+    )
+
+    with gr.Tab("⓪ 零基础入门：RAGAS 基本用法"):
+        gr.Markdown(BEGINNER_GUIDE_MD)
+
+    with gr.Tab("① RAGAS 评测（主演示 · 单条诊断）"):
+        with gr.Accordion("🧪 小白 3 分钟必做动手实验（点击展开，按顺序试一遍立刻开窍）", open=True):
+            gr.Markdown(HANDS_ON_EXPERIMENTS_MD)
+
+        gr.Markdown("### 第一步：选择测试样本与评分标准（评测输入）")
+        with gr.Row():
+            sample_dd = gr.Dropdown(CASE_LABELS, label="内置教学样本（覆盖正向 / 超纲拒答 / 换问法）", value=CASE_LABELS[0])
+        question_tb = gr.Textbox(label="问题 (user_input)", value=SAMPLE_CASES[0][0], lines=1)
+        ref_box = gr.Textbox(
+            label="📋 参考答案 reference（理想完整回答，供检索层 Precision/Recall 对照）",
+            value=SAMPLE_CASES[0][2],
+            lines=2,
+            interactive=False,
+            info="提示：端到端 pass/fail 裁判不看参考答案，只看下方的 grading_notes；检索层的精确度/召回率才需要参考答案。",
+        )
+        notes_tb = gr.Textbox(
+            label="📝 评分标准 grading_notes（每条一个得分点，支持现场修改测试灵敏度）",
+            value=SAMPLE_CASES[0][1],
+            lines=2,
+            info="动手试试：加上一条知识库里没有的要求（如“- 必须三人以上合奏”）再点运行，观察判分翻转！",
+        )
+        hint_md = gr.Markdown(f"💡 {SAMPLE_CASES[0][3]}")
+        topk_sl = gr.Slider(1, 5, value=3, step=1, label="检索 top-k（每次从知识库最多取几篇文档喂给模型）")
+        run_btn = gr.Button("🚀 第二步：运行 RAG → 端到端判分", variant="primary")
+
+        with gr.Row():
+            score_box = gr.Textbox(
+                label="RAGAS 端到端判分（DiscreteMetric：pass/fail + 裁判理由）",
+                lines=3,
+            )
+        zh_box = gr.Textbox(
+            label="🇨🇳 通俗解读（AI 用大白话解释本次判分逻辑，不改变原始分数）",
+            lines=3,
+            interactive=False,
+        )
+        with gr.Row():
+            answer_box = gr.Textbox(label="RAG 回答 (response)", lines=5)
+            docs_box = gr.Textbox(
+                label="检索到的上下文 (retrieved_contexts)",
+                lines=5,
+                info="注：此处数字为关键词共现次数（整数）；生成前会按位置重编号为 Document 1..k。",
+            )
+        log_box = gr.Textbox(
+            label="本次全链路 Trace 日志文件（打开该 JSON 可复盘完整检索得分、Prompt 长度与 Token 用量）"
+        )
+        run_state = gr.State()
+
+        gr.Markdown(
+            "---\n### 📊 第三步：分层指标拆解 & 自动下结论（定位到底是检索还是生成的锅）\n"
+            "端到端一个 `pass/fail` 分不清**检索漏资料**和**模型瞎编**。"
+            "点击下方按钮并发计算 **RAGAS 原生四指标 + 零成本规则指标**，系统会自动组合 5 个信号给出**根因诊断与下一步调优动作**。"
+        )
+        deep_btn = gr.Button("📊 运行分层指标评测并生成诊断结论（约 10~20 秒，优先复用上方刚跑出的问答）", variant="secondary")
+        with gr.Row():
+            retrieval_box = gr.Textbox(
+                label="🔍 检索质量 | Context Precision / Recall（0~1，越高越准全）",
+                lines=7,
+                interactive=False,
+            )
+            generation_box = gr.Textbox(
+                label="✍️ 生成质量 | Faithfulness / Answer Relevancy（0~1，防幻觉与防跑题）",
+                lines=7,
+                interactive=False,
+            )
+            rule_box = gr.Textbox(
+                label="⚖️ 规则门禁 | 关键要点覆盖率（自定义 BaseMetric，0 成本零抖动）",
+                lines=7,
+                interactive=False,
+            )
+        diagnosis_md = gr.Markdown(
+            "💡 *点击上方「📊 运行分层指标评测并生成诊断结论」后，此处将自动展示三步读数、根因归属与调优行动清单。*"
+        )
+        embed_md = gr.Markdown(embed_footer())
+
+        sample_dd.change(
+            on_sample_change,
+            inputs=[sample_dd],
+            outputs=[question_tb, notes_tb, ref_box, hint_md],
+        )
+        run_btn.click(
+            run_rag_and_eval,
+            inputs=[question_tb, notes_tb, topk_sl],
+            outputs=[answer_box, docs_box, score_box, zh_box, log_box, run_state],
+        )
+        deep_btn.click(
+            run_deep_eval_ui,
+            inputs=[question_tb, notes_tb, ref_box, topk_sl, run_state],
+            outputs=[retrieval_box, generation_box, rule_box, diagnosis_md, embed_md],
+        )
+
+    with gr.Tab("② 知识库与测试集设计"):
+        gr.Markdown(
+            "### 📚 当前演示知识库（RAG 检索源，共 5 条文档）\n"
+            "全部关于印度古典音乐里的 **“拉格（Raga）”** —— 这正是官方模板自带的撞名彩蛋（与 `Ragas` 评测框架同名）。"
+            "因此：**问印度音乐，系统找得到资料；问 Ragas 0.3 软件框架，系统必然找不到资料（专门用来测防幻觉拒答！）**。"
+        )
+        kb_md = "\n".join(f"- 📄 **Doc {i}**：{d}" for i, d in enumerate(DOCUMENTS))
+        gr.Markdown(kb_md)
+        gr.Markdown(KB_DESIGN_GUIDE_MD)
+
+    with gr.Tab("③ 关于本演示与面试备讲"):
+        # 内置样本 × 参考答案汇总表（数据源与 Tab① 完全一致，来自 SAMPLE_CASES）
+        # 注意：Markdown 段落行若缩进 >=4 空格会被渲染成代码块，因此各段先 dedent 再拼接
+        ref_rows = "\n".join(
+            f"| {i + 1} | {c[0]} | {c[2]} | {c[3].split('→')[-1].strip() if '→' in c[3] else c[3]} |"
+            for i, c in enumerate(SAMPLE_CASES)
+        )
+        head_md = textwrap.dedent(
+            """
+            ### 技术栈全景
+            | 组件 | 实现 |
+            |---|---|
+            | 评测框架 | ragas 0.4.4（collections 异步四指标 / DiscreteMetric / llm_factory） |
+            | 分层指标 | Context Precision / Recall（检索层） + Faithfulness / Answer Relevancy（生成层） |
+            | 自定义指标 | KeyPointCoverageMetric（继承 BaseMetric，确定性规则计算，零 LLM 成本） |
+            | 结果诊断引擎 | `diagnosis.py`（6 类单条故障画像自动归因 + A/B 逐样本拆解与三步决策结论） |
+            | 版本对比 | ragas `Dataset` + `@experiment`（命令行最小示例见同目录 `evals.py`） |
+            | 评委 & 生成 LLM | DeepSeek（OpenAI 兼容接口，deepseek-chat） |
+            | 嵌入模型 | 阿里百炼 text-embedding-v3（本地 bge-small-zh-v1.5 自动兜底） |
+            | RAG | 关键词命中检索 + LLM 生成，UTF-8 全链路 JSON trace 落盘 |
+
+            ### 内置样本与参考答案对照表
+            | # | 问题 | 参考答案（理想回答要点） | 预期表现与教学目的 |
+            |---|---|---|---|
+        """
+        )
+        quote_md = textwrap.dedent(
+            """
+            > 参考答案均依据“② 知识库”中的文档整理；端到端评委判分只看「评分标准（grading_notes）」，
+            > 不看参考答案本身 —— 参考答案供人类对照及计算检索层 Precision/Recall 使用。
+
+            ### 核心工程认知提炼（下方手风琴内含详细问答话术）
+            - **标准即数据**：`grading_notes` 把主观好坏变成可审计、可跟 Git 绑定的版本化数据
+            - **防幻觉优先**：知识库未覆盖时，“诚实拒答 + 裁判判 fail”是防线正常工作的证明
+            - **规则与裁判互补**：可枚举的判断写确定性规则当提交门禁，模糊语义判断才交给 LLM 当发版体检
+            - **无对比不评测**：单看一版几分没意义，同一测试集下 A/B 分数涨跌与分层归因才能指导上线决策
+        """
+        )
+        gr.Markdown(textwrap.dedent(head_md) + ref_rows + "\n" + textwrap.dedent(quote_md))
+
+        with gr.Accordion("🗣 面试话术参考（点击展开，备讲用）", open=False):
+            for q, a in INTERVIEW_QA:
+                gr.Markdown(f"**Q：{q}**")
+                gr.Markdown(textwrap.dedent(a).strip())
+                gr.Markdown("---")
+
+    with gr.Tab("④ 版本对比（A/B 实验 · 看表下结论）"):
+        gr.Markdown(
+            textwrap.dedent(
+                """
+                ### 📈 第四步：版本对比与工程决策（评测真正产生价值的地方）
+
+                单次跑分只能回答「这版几分」，**固定测试集做 A/B 版本对比，才能回答「我这次改代码到底有没有用、能不能上线」**。
+
+                | 对比项 | 配置 A（对照组） | 配置 B（实验组） |
+                |---|---|---|
+                | 检索策略 | `top-k = 1`（每次只取最相关 1 篇文档） | `top-k = 3`（每次最多取 3 篇文档） |
+                | 模拟场景 | 上下文省 Token，但可能漏掉分散在多篇文档里的要点 | 召回更全，但需观察是否混入无关文档拉低忠实度 |
+
+                **本页自动输出三层报告教你读表下结论**：
+                1. **第一层（整体均值表）**：一眼看 5 项指标的大盘涨跌方向（差值超过 `±0.02` 才标箭头，过滤微小浮点误差）。
+                2. **第二层（逐样本明细表）**：揪出哪条样本真正受益、哪条样本因“只命中 1 篇文档”稀释了涨幅、哪条是超纲拒答题。
+                3. **第三层（三步读表法与工程决策）**：用零抖动的规则指标锚定真伪提升，自动给出 **【推荐采纳 / 保留原配置 / 差异不显著】** 的明确结论。
+                """
+            )
+        )
+        cmp_choice = gr.Radio(
+            choices=["2 条样本（约 30 秒，仅正向题，最易看清检索增益）", "8 条样本（完整测试集，含正向覆盖 / 换问法 / 2 条超纲拒答负样本，样本更多均值更稳）"],
+            value="2 条样本（约 30 秒，仅正向题，最易看清检索增益）",
+            label="选择实验测试集规模",
+        )
+        cmp_btn = gr.Button("▶ 运行 A/B 实验并生成三层决策报告（top-k=1 vs top-k=3）", variant="primary")
+        cmp_md = gr.Markdown("点击上方按钮开始运行 `@experiment` 对比实验…")
+        cmp_log = gr.Textbox(
+            label="实验落盘产物（两份 ragas Experiment CSV 路径，可直接用 Excel 或编辑器查看原始列）",
+            lines=3,
+            interactive=False,
+        )
+        cmp_btn.click(run_ab, inputs=[cmp_choice], outputs=[cmp_md, cmp_log])
+
+if __name__ == "__main__":
+    logging.getLogger("app").info(
+        "启动 Gradio 服务（server_port=None，从 7860 起自动回退）；日志文件：%s", LOG_PATH
+    )
+    print(f"日志文件：{LOG_PATH}")
+    # server_port=None: 从 7860 起自动找空闲端口（WorkBuddy 等工具占用 7860 时自动回退）
+    demo.launch(server_name="127.0.0.1", server_port=None, inbrowser=True, theme=gr.themes.Soft())
