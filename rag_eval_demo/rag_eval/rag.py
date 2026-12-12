@@ -17,6 +17,13 @@ DOCUMENTS = [
     "拉格可以用各种乐器演奏，也可以人声吟唱。",
 ]
 
+# 默认生成模板：{query} / {context} 为必填占位符（界面修改 System Prompt 时据此校验）
+DEFAULT_SYSTEM_PROMPT = """请根据以下文档回答问题。如果文档中没有相关信息，请如实说明无法回答，不要编造。
+问题: {query}
+文档:
+{context}
+回答:"""
+
 
 @dataclass
 class TraceEvent:
@@ -91,6 +98,61 @@ def _cosine_similarity(a: List[float], b: List[float]) -> float:
     return dot / (norm_a * norm_b)
 
 
+class EmbeddingRetriever(BaseRetriever):
+    """向量语义检索器：按「问题-文档」嵌入余弦相似度（0~1）排序。
+
+    教学点：语义检索能接住换问法（字面不撞词也能召回），但没有关键词模式
+    「0 命中」的概念——超纲问题也会捞回弱相关文档，更依赖生成层诚实拒答。
+    嵌入不可用时 fit() 抛异常，由调用方决定降级（见 app._switch_retriever）。
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._vectors: List[List[float]] = []
+
+    def fit(self, documents: List[str]):
+        from metrics_layer import get_embeddings  # 延迟导入：rag.py 仍可独立使用
+
+        self.documents = documents
+        self._vectors = get_embeddings().embed_texts(documents)
+
+    def get_top_k(self, query: str, k: int = 3) -> List[tuple]:
+        from metrics_layer import get_embeddings
+
+        query_vec = get_embeddings().embed_texts([query])[0]
+        scores = [
+            (i, _cosine_similarity(query_vec, vec))
+            for i, vec in enumerate(self._vectors)
+        ]
+        scores.sort(key=lambda x: x[1], reverse=True)
+        return scores[:k]
+
+
+class HybridRetriever(BaseRetriever):
+    """混合检索器：融合分 = 关键词命中数 + 语义相似度（clamp 到 ≥0），兼顾字面与语义。"""
+
+    def __init__(self):
+        super().__init__()
+        self._keyword = SimpleKeywordRetriever()
+        self._embedding = EmbeddingRetriever()
+
+    def fit(self, documents: List[str]):
+        self.documents = documents
+        self._keyword.fit(documents)
+        self._embedding.fit(documents)
+
+    def get_top_k(self, query: str, k: int = 3) -> List[tuple]:
+        n = len(self.documents)
+        kw_scores = dict(self._keyword.get_top_k(query, k=n))
+        vec_scores = dict(self._embedding.get_top_k(query, k=n))
+        scores = [
+            (i, max(kw_scores.get(i, 0), 0) + max(vec_scores.get(i, 0), 0))
+            for i in range(n)
+        ]
+        scores.sort(key=lambda x: x[1], reverse=True)
+        return scores[:k]
+
+
 class ExampleRAG:
     """
     Simple RAG system that:
@@ -117,14 +179,7 @@ class ExampleRAG:
         """
         self.llm_client = llm_client
         self.retriever = retriever or SimpleKeywordRetriever()
-        self.system_prompt = (
-            system_prompt
-            or """请根据以下文档回答问题。如果文档中没有相关信息，请如实说明无法回答，不要编造。
-问题: {query}
-文档:
-{context}
-回答:"""
-        )
+        self.system_prompt = system_prompt or DEFAULT_SYSTEM_PROMPT
         self.documents = []
         self.is_fitted = False
         self.traces = []
@@ -343,7 +398,12 @@ class ExampleRAG:
         return retrieved_docs
 
     def generate_response(
-        self, query: str, top_k: int = 3, rerank: bool = False, min_score: int = 0
+        self,
+        query: str,
+        top_k: int = 3,
+        rerank: bool = False,
+        min_score: int = 0,
+        temperature: float = 0.0,
     ) -> str:
         """
         Generate response to query using retrieved documents
@@ -351,6 +411,7 @@ class ExampleRAG:
         Args:
             query: User query
             top_k: Number of documents to retrieve
+            temperature: Sampling temperature (0 = deterministic, demo default)
 
         Returns:
             Generated response
@@ -389,6 +450,7 @@ class ExampleRAG:
                     "prompt_length": len(prompt),
                     "context_length": len(context),
                     "num_context_docs": len(retrieved_docs),
+                    "temperature": temperature,
                 },
             )
         )
@@ -400,6 +462,7 @@ class ExampleRAG:
                     {"role": "system", "content": self.system_prompt},
                     {"role": "user", "content": prompt},
                 ],
+                temperature=temperature,
             )
 
             response_text = response.choices[0].message.content.strip()
@@ -438,6 +501,7 @@ class ExampleRAG:
         rerank: bool = False,
         min_score: int = 0,
         run_id: Optional[str] = None,
+        temperature: float = 0.0,
     ) -> Dict[str, Any]:
         """
         Complete RAG pipeline: retrieve documents and generate response
@@ -476,7 +540,8 @@ class ExampleRAG:
                 question, top_k, rerank=rerank, min_score=min_score
             )
             response = self.generate_response(
-                question, top_k, rerank=rerank, min_score=min_score
+                question, top_k, rerank=rerank, min_score=min_score,
+                temperature=temperature,
             )
 
             result = {"answer": response, "run_id": run_id}

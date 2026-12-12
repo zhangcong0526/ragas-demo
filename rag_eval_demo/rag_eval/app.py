@@ -76,7 +76,14 @@ from compare_versions import run_ab_comparison  # noqa: E402
 from diagnosis import diagnose_single_eval, format_single_diagnosis  # noqa: E402
 from metrics_custom import KeyPointCoverageMetric, point_detail  # noqa: E402
 from metrics_layer import embed_status, evaluate_layers, format_layer, warmup  # noqa: E402
-from rag import DOCUMENTS, default_rag_client  # noqa: E402
+from rag import (  # noqa: E402
+    DEFAULT_SYSTEM_PROMPT,
+    DOCUMENTS,
+    EmbeddingRetriever,
+    HybridRetriever,
+    SimpleKeywordRetriever,
+    default_rag_client,
+)
 
 from ragas.llms import llm_factory  # noqa: E402
 from ragas.metrics import DiscreteMetric  # noqa: E402
@@ -167,7 +174,19 @@ SAMPLE_CASES = [
     ),
 ]
 
-CASE_LABELS = [f"样本{i + 1}：{c[0]}" for i, c in enumerate(SAMPLE_CASES)]
+def _case_type_tag(hint: str) -> str:
+    """从样本提示里提取题型后缀（口径与 Tab② 覆盖度体检一致：超纲 / 换问法 / 正向）"""
+    if "超纲" in hint:
+        return "超纲拒答"
+    if "换问法" in hint:
+        return "换问法"
+    return "正向覆盖"
+
+
+CASE_LABELS = [
+    f"样本{i + 1}：{c[0]}（{_case_type_tag(c[3])}）"
+    for i, c in enumerate(SAMPLE_CASES)
+]
 
 BEGINNER_GUIDE_MD = textwrap.dedent(
     """
@@ -192,11 +211,11 @@ BEGINNER_GUIDE_MD = textwrap.dedent(
 
     | 字段名（RAGAS 0.4 标准） | 大白话含义 | 谁产生的？ | 哪些指标必须用它？ |
     |---|---|---|---|
-    | `user_input`（用户提问） | 用户提的问题 | 测试集预先写好 | 四大分层指标全部需要（`Context Precision`、`Context Recall`、`Faithfulness`、`Answer Relevancy`），裁判与规则指标也要用 |
-    | `retrieved_contexts`（检索上下文） | 本次检索出来的文档片段列表（`list[str]`） | RAG 检索器实时返回 | 四大分层指标同样全要（`Context Precision`、`Context Recall`、`Faithfulness`、`Answer Relevancy`） |
-    | `response`（回答） | RAG 最终生成的回答文本 | RAG 生成模型实时返回 | `Faithfulness`、`Answer Relevancy`、`DiscreteMetric`、规则指标 |
-    | `reference`（参考答案） | 人工编写的标准参考答案 | 测试集预先写好（成本最高） | `Context Precision`、`Context Recall`（没它就无法评估检索召回） |
-    | `grading_notes`（评分要点，扩展） | 人工列出的评分得分点清单（如 `- 必须提即兴发挥`） | 测试集预先写好 | `DiscreteMetric`（pass/fail 裁判）、`KeyPointCoverageMetric`（规则门禁） |
+    | `user_input`（用户提问） | 用户提的问题 | 测试集预先写好 | 四大分层指标全要（精确度/召回率/忠实度/相关性），裁判与规则指标也要用 |
+    | `retrieved_contexts`（检索上下文） | 本次检索出来的文档片段列表（`list[str]`） | RAG 检索器实时返回 | 同上（四大分层指标全要） |
+    | `response`（回答） | RAG 最终生成的回答文本 | RAG 生成模型实时返回 | 忠实度、答案相关性（生成层指标），裁判与规则指标 |
+    | `reference`（参考答案） | 人工编写的标准参考答案 | 测试集预先写好（成本最高） | 精确度、召回率（没它就无法评估检索） |
+    | `grading_notes`（评分要点，扩展） | 人工列出的评分得分点清单（如 `- 必须提即兴发挥`） | 测试集预先写好 | LLM 裁判（pass/fail）、要点覆盖率（规则门禁） |
 
     ---
 
@@ -261,14 +280,42 @@ BEGINNER_GUIDE_MD = textwrap.dedent(
 
     # 在 async 函数中执行：results = await run_eval.arun(ds)
     ```
+
+    真实跑一次 `uv run python evals.py`，终端会打印如下结果（2026-12-12 实测记录；LLM 裁判分数有 ±0.1 左右浮动属正常，规则覆盖率同输入完全可复现）：
+
+    ```text
+    1) 测试集已加载并落盘：8 条样本 -> evals/datasets/test_dataset.csv
+
+    2) 实验执行完成！通过 7/8 条（含 1 条刻意设计的超纲拒答负样本）：
+       [1] 换问法稳健题（预期 pass） | 问题：知识库里提到印度了吗？
+           裁判：pass（规则覆盖率 1.00）| 理由：回答明确提到文档中提及印度古典音乐，符合评分标准。
+       [2] 正向覆盖题（预期 pass） | 问题：拉格是如何演奏的？
+           裁判：pass（规则覆盖率 1.00）| 理由：回答明确提到“演奏需要在既定结构内进行即兴发挥”，与评分标准要点一致。
+       [3] 换问法稳健题（预期 pass） | 问题：拉格属于什么类型的音乐？
+           裁判：pass（规则覆盖率 0.92）| 理由：回答明确指出拉格属于印度古典音乐中的旋律框架，完全包含评分标准要点。
+       [4] 正向覆盖题（预期 pass） | 问题：不同种类的拉格有什么区别？
+           裁判：pass（规则覆盖率 1.00）| 理由：回答明确提到拉格有许多种类且每一种都有其独特的情绪和演奏时段，包含了评分标准中的要点。
+       [5] 正向覆盖题（预期 pass） | 问题：拉格能唤起听众的什么情感？
+           裁判：pass（规则覆盖率 0.83）| 理由：回答明确提到拉格能唤起听众内心的特定情感，完全包含评分标准中的要点。
+       [6] 超纲负样本（预期诚实拒答并判 fail） | 问题：什么是 ragas 0.3
+           裁判：fail（规则覆盖率 0.00）| 理由：回答表示文档中没有相关信息，未包含评分标准要求的以实验为核心支柱以及数据集、实验与指标的抽象等要点。
+       [7] 正向覆盖题（预期 pass） | 问题：拉格可以用哪些乐器演奏？
+           裁判：pass（规则覆盖率 1.00）| 理由：回答明确包含评分标准中的两个要点：可以用各种乐器演奏，也可以人声吟唱。
+       [8] 正向覆盖题（预期 pass） | 问题：拉格的定义是什么？
+           裁判：pass（规则覆盖率 0.86）| 理由：回答明确包含“拉格是印度古典音乐中的旋律框架”这一要点。
+
+    3) 实验明细 CSV 已保存至：evals/experiments/<实验名>.csv（实验名每次自动生成）
+    ```
+
+    读这份输出的三个重点：**第 [6] 条 fail 是剧本设计**（超纲负样本，模型诚实拒答 = 防幻觉防线正常，对照 Tab① 实验 B）；**规则覆盖率与裁判结论基本同向**，两者打架时按第二课「裁判 vs 规则分歧」人工抽检；明细 CSV 就是第二课「三步读表法」里逐样本拆解的数据源。
     """
 ).strip()
 
 HANDS_ON_EXPERIMENTS_MD = textwrap.dedent(
     """
-    1. **实验 A（看懂“通过不代表没瓶颈”）**：保持默认 **样本1**，先点 `🚀 运行 RAG → 评测`（看到 `✅ 通过`），再点下方 `📊 运行分层指标评测` —— 看 **🩺 自动诊断结论卡** 如何揪出“生成很稳但检索召回只有 0.50”的隐藏短板！
-    2. **实验 B（看懂“不通过反而是好事”）**：下拉切换到 **样本2（什么是 ragas 0.3）**，点运行 —— 知识库只有印度音乐，模型诚实拒答、裁判判 `❌ 不通过`，再点分层评测看系统如何判定为“防幻觉防线正常”。
-    3. **实验 C（体验“标准写歪，分数全歪”）**：切回 **样本1**，在 `grading_notes` 末尾手动加上 ` - 必须由三人以上合奏`（知识库根本没这句话），再点运行 —— 模型回答一字未变，判分立刻翻转为 `❌ 不通过`！
+    1. **实验 A（看懂“通过不代表没瓶颈”）**：保持默认 **样本1（正向覆盖）**，先点 `🚀 运行 RAG → 评测`（看到 `✅ 通过`），再点下方 `📊 运行分层指标评测` —— 看 **🩺 自动诊断结论卡** 如何揪出“生成很稳但检索召回只有 0.50”的隐藏短板！
+    2. **实验 B（看懂“不通过反而是好事”）**：下拉切换到 **样本2（什么是 ragas 0.3 · 超纲拒答）**，点运行 —— 知识库只有印度音乐，模型诚实拒答、裁判判 `❌ 不通过`，再点分层评测看系统如何判定为“防幻觉防线正常”。
+    3. **实验 C（体验“标准写歪，分数全歪”）**：切回 **样本1（正向覆盖）**，在 `grading_notes` 末尾手动加上 ` - 必须由三人以上合奏`（知识库根本没这句话），再点运行 —— 模型回答一字未变，判分立刻翻转为 `❌ 不通过`！
     4. **实验 D（亲眼看到 Reranker 发挥作用）**：勾选 `启用向量重排`，再点一次运行 —— 对比检索面板：入选的文档没变（召回率 Recall 不变），但**顺序按语义重排了**（精确度 Context Precision 提升）。这就是诊断建议「加重排器」的实际效果：只改顺序，不改候选！
     5. **实验 E（感受阈值过滤的跷跷板）**：拖动 `相似度阈值过滤` 滑杆到 5，再点运行 —— 低分陪跑文档被剔除：候选变少后 **Context Precision 上涨、Context Recall 可能下跌**；把阈值调到 9 会全军覆没，模型只能诚实拒答——这就是「宁可拒答也不瞎编」的防幻觉另一课！
     """
@@ -383,7 +430,7 @@ INTERVIEW_QA = [
         """
         **一句话**：AI 输出有随机性、不可复现，trace 是复盘与定位问题的唯一依据。
 
-        - 每次问答落一份 JSON：检索到的文档及相似度、prompt/context 长度、模型与参数、token 用量
+        - 每次问答落一份 JSON：检索到的文档及相似度、prompt/context 长度、模型与参数（含 temperature）、token 用量
         - 传统测试靠“复现步骤”，AI 测试靠“复现上下文” —— trace 就是那份上下文快照
         - 页面上“检索到的上下文”就是把 trace 的关键部分可视化，演示时可直接指给面试官看
         """,
@@ -417,6 +464,8 @@ INTERVIEW_QA = [
         **一句话**：单次分数只回答“这版几分”，版本对比才回答“我的改动有没有用”。
 
         - 本项目 Tab③：同一测试集跑 top-k=1 与 top-k=3，五个指标并列比差值
+        （实验固定跑受控默认：关键词检索 / 默认 Prompt / temperature=0，与 Tab① 的进阶参数隔离，
+        保证两组之间唯一变量是 top-k —— 这就是评测里的「控制变量法」）
         - 关键读法：只有检索层变化 → 瓶颈在检索；检索没动而忠实度掉了 → 问题在生成或 prompt
         - 实现用 ragas 官方 `Dataset` + `@experiment`，结果落盘成 CSV；配合 `version_experiment()`
         能把实验与 git commit 绑定——**RAGAS 把可追溯性交给 git，而不是自己造版本表**
@@ -470,26 +519,106 @@ def on_sample_change(label):
     return q, notes, ref, f"💡 {hint}"
 
 
-def run_rag_and_eval(question, grading_notes, top_k, rerank=False, min_score=0):
+SEARCH_MODES = ("关键词匹配", "向量语义", "关键词+向量混合")
+
+# 检索器实例缓存：同一模式只 fit 一次（向量 fit 需要调嵌入模型，避免每次点击重复嵌入）
+_retriever_cache = {}
+
+
+def _make_retriever(mode: str):
+    """按模式新建检索器并 fit 当前知识库；嵌入不可用时抛异常，由调用方降级。"""
+    if mode == SEARCH_MODES[1]:
+        retriever = EmbeddingRetriever()
+    elif mode == SEARCH_MODES[2]:
+        retriever = HybridRetriever()
+    else:
+        retriever = SimpleKeywordRetriever()
+    retriever.fit(rag_client.documents)
+    return retriever
+
+
+def _switch_retriever(mode: str):
+    """按 UI 检索模式切换 rag_client 的检索器。返回 (实际生效模式, 降级说明)。"""
+    target = mode if mode in SEARCH_MODES else SEARCH_MODES[0]
+    note = ""
+    cached = _retriever_cache.get(target)
+    if cached is None:
+        try:
+            cached = _make_retriever(target)
+        except Exception as e:
+            note = (
+                f"⚠️ 嵌入模型不可用（{type(e).__name__}: {str(e)[:80]}），"
+                "本次自动降级为「关键词匹配」"
+            )
+            target = SEARCH_MODES[0]
+            cached = _retriever_cache.get(target) or _make_retriever(target)
+        _retriever_cache[target] = cached
+    rag_client.retriever = cached
+    rag_client.is_fitted = True
+    return target, note
+
+
+def run_rag_and_eval(
+    question,
+    grading_notes,
+    top_k,
+    rerank=False,
+    min_score=0,
+    temperature=0.0,
+    search_mode=SEARCH_MODES[0],
+    system_prompt=None,
+):
     """一条链路跑完：检索(可选阈值过滤/向量重排) -> 生成 -> ragas 判分，并把上下文存进 State 供分层评测复用"""
     if not question.strip():
         return "请先输入问题", "", "", "", None, None
     question = question.strip()
 
+    # 0) System Prompt 覆盖：{query}/{context} 占位符缺一不可，否则模型看不到问题与检索文档
+    if system_prompt is not None and system_prompt.strip():
+        if "{query}" not in system_prompt or "{context}" not in system_prompt:
+            raise gr.Error(
+                "System Prompt 必须保留 {query} 与 {context} 两个占位符，"
+                "否则模型看不到问题与检索到的文档。请补回后重试。"
+            )
+        rag_client.system_prompt = system_prompt
+
+    # 0.5) 检索模式切换（嵌入不可用时降级为关键词匹配）；阈值过滤仅关键词模式有意义
+    mode, degrade_note = _switch_retriever(str(search_mode))
+    raw_min = int(min_score or 0)
+    eff_min = raw_min if mode == SEARCH_MODES[0] else 0
+    temperature = float(temperature or 0)
+
     # 1) 检索过程可视化（Doc N 为知识库原始编号；括号内为生成阶段按位置重编号后的临时编号，
     #    与 RAG 回答中「（Document k）」的引用一一对应，方便演示时对照原文）
     docs = rag_client.retrieve_documents(
-        question, top_k=int(top_k), rerank=bool(rerank), min_score=int(min_score or 0)
+        question, top_k=int(top_k), rerank=bool(rerank), min_score=eff_min
     )
     header_notes = []
-    if int(min_score or 0) > 0:
+    if degrade_note:
+        header_notes.append(degrade_note)
+    if mode == SEARCH_MODES[1]:
         header_notes.append(
-            f"🧹 已启用阈值过滤：剔除关键词命中数 < {int(min_score)} 的陪跑文档"
+            "🧭 检索方式：向量语义（分数=余弦相似度 0~1；没有「0 命中」概念，"
+            "超纲问题也会捞回弱相关文档，更依赖生成层诚实拒答）"
+        )
+    elif mode == SEARCH_MODES[2]:
+        header_notes.append(
+            "🧭 检索方式：关键词+向量混合（融合分=命中数+语义相似度，兼顾字面与换问法）"
+        )
+    if raw_min > 0 and mode == SEARCH_MODES[0]:
+        header_notes.append(
+            f"🧹 已启用阈值过滤：剔除关键词命中数 < {raw_min} 的陪跑文档"
             "（候选变少：Context Precision 通常上涨、Context Recall 可能下跌）"
         )
+    elif raw_min > 0:
+        header_notes.append("🧹 阈值过滤仅「关键词匹配」模式生效，本次已忽略")
     if rerank:
         header_notes.append(
             "🧠 已启用向量重排：只对入选候选重新排序（Recall 不变，Context Precision 提升）"
+        )
+    if temperature > 0:
+        header_notes.append(
+            f"🌡️ temperature={temperature:.1f}：生成带随机性，同题重跑分数抖动属正常现象，不是改善"
         )
     if docs:
         if rerank:
@@ -498,8 +627,13 @@ def run_rag_and_eval(question, grading_notes, top_k, rerank=False, min_score=0):
                 for pos, d in enumerate(docs, 1)
             )
         else:
+            score_fmt = {
+                SEARCH_MODES[0]: lambda s: f"关键词命中数(相似度) {s}",
+                SEARCH_MODES[1]: lambda s: f"余弦相似度 {s:.3f}",
+                SEARCH_MODES[2]: lambda s: f"融合分(命中+语义) {s:.3f}",
+            }[mode]
             doc_table = "\n".join(
-                f"[Doc {d['document_id']}](生成时编号 Document {pos}) 关键词命中数(相似度) {d['similarity_score']}\n{d['content']}"
+                f"[Doc {d['document_id']}](生成时编号 Document {pos}) {score_fmt(d['similarity_score'])}\n{d['content']}"
                 for pos, d in enumerate(docs, 1)
             )
         if header_notes:
@@ -511,7 +645,8 @@ def run_rag_and_eval(question, grading_notes, top_k, rerank=False, min_score=0):
 
     # 2) RAG 生成（含完整 trace 落盘）
     result = rag_client.query(
-        question, top_k=int(top_k), rerank=bool(rerank), min_score=int(min_score or 0)
+        question, top_k=int(top_k), rerank=bool(rerank), min_score=eff_min,
+        temperature=temperature,
     )
     answer = result["answer"]
     log_path = result.get("logs", "")
@@ -684,8 +819,11 @@ def ab_sample_preview(choice: str) -> str:
 
 
 async def run_ab(choice: str):
-    """Tab③：跑 A/B 对比实验"""
+    """Tab③：跑 A/B 对比实验（受控默认：关键词检索 + 默认 Prompt + temperature=0，
+    不受 Tab① 进阶参数影响，保证两组之间唯一变量是 top-k）"""
     samples = _ab_samples(choice)
+    _switch_retriever(SEARCH_MODES[0])
+    rag_client.system_prompt = DEFAULT_SYSTEM_PROMPT
     try:
         out = await run_ab_comparison(llm, rag_client, samples)
     except Exception as e:
@@ -694,7 +832,8 @@ async def run_ab(choice: str):
     md = (
         out["table_md"]
         + f"\n\n<sub>耗时 {out['elapsed']:.0f}s　·　测试集与结果由 `ragas.Dataset` / `@experiment` "
-        "落盘，可回溯、可重跑</sub>"
+        "落盘，可回溯、可重跑　·　本实验固定受控默认（关键词检索 / 默认 System Prompt / "
+        "temperature=0），与 Tab① 进阶参数隔离</sub>"
     )
     return md, "\n".join(out["paths"])
 
@@ -750,8 +889,29 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             value=0,
             step=1,
             label="相似度阈值过滤：只保留关键词命中数 ≥ 阈值的文档（0 = 关闭，默认）",
-            info="剔除低分陪跑文档——候选变少后 Context Precision 通常上涨、Context Recall 可能下跌（精确度/召回率跷跷板）。调到过高会把文档全部过滤，模型只能诚实拒答，也是一堂防幻觉课！",
+            info="剔除低分陪跑文档——候选变少后 Context Precision 通常上涨、Context Recall 可能下跌（精确度/召回率跷跷板）。调到过高会把文档全部过滤，模型只能诚实拒答，也是一堂防幻觉课！仅「关键词匹配」检索方式下生效。",
         )
+        mode_rd = gr.Radio(
+            list(SEARCH_MODES),
+            value=SEARCH_MODES[0],
+            label="检索方式（检索器）：字面 / 语义 / 混合",
+            info="关键词匹配=默认（按字面命中计数，超纲题 0 命中→诚实拒答）；向量语义=按嵌入余弦相似度排序，能接住换问法，但没有「0 命中」概念；混合=命中数+语义相似度融合。切到向量/混合首次运行需嵌入模型就绪（见页面底部状态栏），不可用会自动降级回关键词匹配。",
+        )
+        temp_sl = gr.Slider(
+            0.0,
+            1.0,
+            value=0.0,
+            step=0.1,
+            label="生成温度 temperature（0 = 确定性输出，默认）",
+            info="忠实度 Faithfulness 偏低时的第一板斧就是「调低 temperature」：调高后模型更爱自由发挥、幻觉风险上升。试着调到 0.8 连跑两次同一题，感受判分与回答的抖动！",
+        )
+        with gr.Accordion("✍️ System Prompt 模板（进阶：现场改生成约束，点击展开）", open=False):
+            prompt_tb = gr.Textbox(
+                value=DEFAULT_SYSTEM_PROMPT,
+                lines=5,
+                label="System Prompt（必须保留 {query} 与 {context} 占位符）",
+                info="忠实度偏低时的第二板斧是「收紧 System Prompt」。试着把「请如实说明无法回答」改成更强硬的「文档未提及的内容一律禁止回答，只输出拒答语」，再跑超纲样本 2 看拒答表现。",
+            )
         run_btn = gr.Button("🚀 第二步：运行 RAG → 端到端判分", variant="primary")
 
         with gr.Row():
@@ -769,7 +929,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             docs_box = gr.Textbox(
                 label="检索到的上下文 (retrieved_contexts)",
                 lines=5,
-                info="注：[Doc N] 为知识库原始编号，括号内「生成时编号 Document k」与回答中的引用一一对应；未开重排时显示关键词共现次数（整数），勾选「启用向量重排」后显示语义相似度（0~1）。",
+                info="注：[Doc N] 为知识库原始编号，括号内「生成时编号 Document k」与回答中的引用一一对应；分数含义随检索方式变化：关键词匹配=命中次数（整数）、向量语义=余弦相似度（0~1）、混合=融合分；勾选「启用向量重排」后显示重排后语义相似度（0~1）。",
             )
         log_box = gr.Textbox(
             label="本次全链路 Trace 日志文件（打开该 JSON 可复盘完整检索得分、Prompt 长度与 Token 用量）"
@@ -810,7 +970,16 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
         )
         run_btn.click(
             run_rag_and_eval,
-            inputs=[question_tb, notes_tb, topk_sl, rerank_cb, thresh_sl],
+            inputs=[
+                question_tb,
+                notes_tb,
+                topk_sl,
+                rerank_cb,
+                thresh_sl,
+                temp_sl,
+                mode_rd,
+                prompt_tb,
+            ],
             outputs=[answer_box, docs_box, score_box, zh_box, log_box, run_state],
         )
         deep_btn.click(
@@ -893,8 +1062,8 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             | 结果诊断引擎 | `diagnosis.py`（6 类单条故障画像自动归因 + A/B 逐样本拆解与三步决策结论） |
             | 版本对比 | ragas `Dataset` + `@experiment`（命令行最小示例见同目录 `evals.py`） |
             | 评委 & 生成 LLM | DeepSeek（OpenAI 兼容接口，deepseek-chat） |
-            | 嵌入模型 | 阿里百炼 text-embedding-v3（本地 bge-small-zh-v1.5 自动兜底） |
-            | RAG | 关键词命中检索 + LLM 生成，UTF-8 全链路 JSON trace 落盘 |
+            | 嵌入模型 | 阿里百炼 text-embedding-v3（本地 bge-small-zh-v1.5 自动兜底），供相关性指标 / 向量重排 / 向量与混合检索共用 |
+            | RAG | 检索方式三选（关键词命中 / 向量语义 / 关键词+向量混合，默认关键词）+ 可调 temperature + System Prompt 模板，UTF-8 全链路 JSON trace 落盘（含 temperature 字段） |
 
             ### 内置样本与参考答案对照表
             | # | 问题 | 参考答案（理想回答要点） | 预期表现与教学目的 |
