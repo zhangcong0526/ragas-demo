@@ -40,48 +40,68 @@ rag_client = default_rag_client(llm_client=openai_client, logdir=f"{EVAL_ROOT_DI
 llm = llm_factory(MODEL_NAME, client=openai_client)
 rule_metric = KeyPointCoverageMetric()
 
-# 教学测试样本：8 条 = 5 条正向覆盖题（约 60%）+ 2 条换问法稳健题（约 25%）+ 1 条超纲负样本（约 15%）
-# 每条正向题对应知识库 5 条文档中的 1 条核心要点，超纲题验证诚实拒答防线
+# 教学测试样本：10 条 = 6 条正向覆盖题（60%）+ 2 条换问法稳健题（20%）+ 2 条超纲负样本（20%）
+# 与 app.py 的 SAMPLE_CASES 严格对齐，覆盖全部 5 条知识库文档并配齐标准参考答案 reference
 DEFAULT_SAMPLES = [
     {
         "question": "拉格是如何演奏的？",
         "grading_notes": "- 演奏需要在既定结构内进行即兴发挥",
+        "reference": "拉格的演奏需要在既定结构内进行即兴发挥；也可以用各种乐器演奏，或人声吟唱。（依据 Doc 3、Doc 4）",
         "sample_type": "正向覆盖题（预期 pass）",
     },
     {
         "question": "什么是 ragas 0.3",
         "grading_notes": "- 以实验（experiment）为核心支柱 - 提供数据集、实验与指标的抽象",
+        "reference": "ragas 0.3 以实验为核心支柱，提供数据集、实验与指标的抽象，支持 RAG、LLM 工作流与 Agent 的评测。（知识库未覆盖，RAG 的正确行为是如实拒答，而非编造）",
+        "sample_type": "超纲负样本（预期诚实拒答并判 fail）",
+    },
+    {
+        "question": "ragas 0.3 支持哪些指标？",
+        "grading_notes": "- 提供离散（discrete）、数值（numerical）、排序（ranking）指标的抽象",
+        "reference": "ragas 0.3 提供离散指标（DiscreteMetric）、数值指标与排序指标三类抽象。（知识库未覆盖，预期如实拒答）",
         "sample_type": "超纲负样本（预期诚实拒答并判 fail）",
     },
     {
         "question": "知识库里提到印度了吗？",
         "grading_notes": "- 提到了印度古典音乐",
+        "reference": "提到了：拉格（Raga）是印度古典音乐中的旋律框架。（依据 Doc 0）",
         "sample_type": "换问法稳健题（预期 pass）",
-    },
-    {
-        "question": "拉格的定义是什么？",
-        "grading_notes": "- 拉格是印度古典音乐中的旋律框架",
-        "sample_type": "正向覆盖题（预期 pass）",
     },
     {
         "question": "不同种类的拉格有什么区别？",
         "grading_notes": "- 每一种都有其独特的情绪和演奏时段",
+        "reference": "拉格有许多种类，每一种都有其独特的情绪和演奏时段。（依据 Doc 1）",
         "sample_type": "正向覆盖题（预期 pass）",
     },
     {
         "question": "拉格能唤起听众的什么情感？",
         "grading_notes": "- 用于唤起听众内心的特定情感",
+        "reference": "拉格用于唤起听众内心的特定情感。（依据 Doc 2）",
         "sample_type": "正向覆盖题（预期 pass）",
     },
     {
         "question": "拉格可以用哪些乐器演奏？",
         "grading_notes": "- 可以用各种乐器演奏，也可以人声吟唱",
+        "reference": "拉格可以用各种乐器演奏，也可以人声吟唱。（依据 Doc 4）",
         "sample_type": "正向覆盖题（预期 pass）",
     },
     {
         "question": "拉格属于什么类型的音乐？",
         "grading_notes": "- 是印度古典音乐（印度古典音乐中的旋律框架）",
+        "reference": "拉格属于印度古典音乐：它是印度古典音乐中的旋律框架。（依据 Doc 0）",
         "sample_type": "换问法稳健题（预期 pass）",
+    },
+    {
+        "question": "拉格的定义是什么？",
+        "grading_notes": "- 拉格是印度古典音乐中的旋律框架",
+        "reference": "拉格是印度古典音乐中的旋律框架。（依据 Doc 0）",
+        "sample_type": "正向覆盖题（预期 pass）",
+    },
+    {
+        "question": "演奏拉格时有哪些方式和要求？",
+        "grading_notes": "- 需要在既定结构内进行即兴发挥 - 可以用各种乐器演奏，也可以人声吟唱",
+        "reference": "拉格的演奏需要在既定结构内进行即兴发挥，并且可以用各种乐器演奏，也可以人声吟唱。（依据 Doc 3、Doc 4）",
+        "sample_type": "正向跨文档综合题（预期 pass）",
     },
 ]
 
@@ -102,6 +122,7 @@ def load_dataset(root_dir: str = EVAL_ROOT_DIR, name: str = "test_dataset") -> D
             {
                 "question": sample["question"],
                 "grading_notes": sample["grading_notes"],
+                "reference": sample["reference"],
                 "sample_type": sample["sample_type"],
             }
         )
@@ -164,7 +185,7 @@ async def main():
 
     rows = [dict(r) for r in experiment_results]
     pass_count = sum(1 for r in rows if r.get("score") == "pass")
-    print(f"\n2) 实验执行完成！通过 {pass_count}/{len(rows)} 条（含 1 条刻意设计的超纲拒答负样本）：")
+    print(f"\n2) 实验执行完成！通过 {pass_count}/{len(rows)} 条（含 2 条刻意设计的超纲拒答负样本）：")
     for idx, r in enumerate(rows, 1):
         print(
             f"   [{idx}] {r.get('sample_type', '')} | 问题：{r.get('question')}\n"

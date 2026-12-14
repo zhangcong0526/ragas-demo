@@ -24,6 +24,7 @@ from diagnosis import (
 )
 from metrics_custom import KeyPointCoverageMetric
 from metrics_layer import evaluate_layers
+from rag import doc_label
 
 RULE_METRIC = KeyPointCoverageMetric()
 
@@ -58,10 +59,15 @@ async def _run_one(rag_client, llm, row: Dict[str, Any], top_k: int) -> Dict[str
         llm=llm, question=question, answer=answer, contexts=contexts, reference=reference
     )
 
+    doc_ids = [d["document_id"] for d in docs]
+    doc_labels = [doc_label(i) for i in doc_ids]
+
     flat: Dict[str, Any] = {
         "question": question,
         "top_k": top_k,
         "n_contexts": len(contexts),
+        "retrieved_doc_ids": ",".join(str(i) for i in doc_ids),
+        "retrieved_doc_labels": "、".join(doc_labels) if doc_labels else "",
         "answer": answer,
         "grading_notes": notes,
     }

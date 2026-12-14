@@ -198,6 +198,90 @@ def test_ab_detail_aligns_rows_by_question_when_async_completion_order_differs()
     assert ab_diag["diluted_count"] == 1
 
 
+def test_ab_detail_renders_precision_and_human_readable_retrieval_changes():
+    configs = [
+        {"id": "A", "label": "A · top-k=1", "top_k": 1},
+        {"id": "B", "label": "B · top-k=3", "top_k": 3},
+    ]
+    results = {
+        "A": [
+            {
+                "question": "拉格是如何演奏的？",
+                "n_contexts": 1,
+                "retrieved_doc_labels": "种类与时段",
+                "context_precision": 0.00,
+                "context_recall": 0.00,
+                "faithfulness": 1.00,
+                "answer_relevancy": 0.00,
+                "keypoint_coverage": 0.08,
+            },
+            {
+                "question": "知识库里提到印度了吗？",
+                "n_contexts": 1,
+                "retrieved_doc_labels": "定义与印度",
+                "context_precision": 1.00,
+                "context_recall": 1.00,
+                "faithfulness": 1.00,
+                "answer_relevancy": 0.85,
+                "keypoint_coverage": 0.75,
+            },
+            {
+                "question": "什么是 ragas 0.3",
+                "n_contexts": 0,
+                "retrieved_doc_labels": "",
+                "context_precision": 0.00,
+                "context_recall": 0.00,
+                "faithfulness": None,
+                "answer_relevancy": 0.00,
+                "keypoint_coverage": 0.00,
+            },
+        ],
+        "B": [
+            {
+                "question": "拉格是如何演奏的？",
+                "n_contexts": 3,
+                "retrieved_doc_labels": "种类与时段、即兴演奏、定义与印度",
+                "context_precision": 0.50,
+                "context_recall": 0.50,
+                "faithfulness": 1.00,
+                "answer_relevancy": 0.98,
+                "keypoint_coverage": 1.00,
+            },
+            {
+                "question": "知识库里提到印度了吗？",
+                "n_contexts": 1,
+                "retrieved_doc_labels": "定义与印度",
+                "context_precision": 1.00,
+                "context_recall": 1.00,
+                "faithfulness": 1.00,
+                "answer_relevancy": 0.84,
+                "keypoint_coverage": 0.75,
+            },
+            {
+                "question": "什么是 ragas 0.3",
+                "n_contexts": 0,
+                "retrieved_doc_labels": "",
+                "context_precision": 0.00,
+                "context_recall": 0.00,
+                "faithfulness": None,
+                "answer_relevancy": 0.00,
+                "keypoint_coverage": 0.00,
+            },
+        ],
+    }
+    detail_md = build_sample_detail_table(results, configs)
+    assert "精确度 Precision" in detail_md
+    assert "检索结果变化" in detail_md
+    assert "规则覆盖率怎么算的" not in detail_md
+    q1_line = next(line for line in detail_md.splitlines() if "拉格是如何演奏的？" in line)
+    assert "原「种类与时段」，新增「即兴演奏」「定义与印度」" in q1_line
+    assert "0.00 → **0.50**" in q1_line
+    q2_line = next(line for line in detail_md.splitlines() if "知识库里提到印度了吗？" in line)
+    assert "无变化，均找到「定义与印度」" in q2_line
+    q3_line = next(line for line in detail_md.splitlines() if "什么是 ragas 0.3" in line)
+    assert "均未找到相关文档" in q3_line
+
+
 if __name__ == "__main__":
     tests = [
         fn

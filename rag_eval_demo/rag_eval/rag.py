@@ -17,6 +17,22 @@ DOCUMENTS = [
     "拉格可以用各种乐器演奏，也可以人声吟唱。",
 ]
 
+# 每篇知识库文档的人话主题短标签（与 DOCUMENTS 下标一一对应，方便小白看懂检索变化）
+DOCUMENT_LABELS = [
+    "定义与印度",
+    "种类与时段",
+    "唤起情感",
+    "即兴演奏",
+    "乐器与人声",
+]
+
+
+def doc_label(doc_id: int) -> str:
+    """将文档下标转换为小白易懂的主题短标签。"""
+    if 0 <= doc_id < len(DOCUMENT_LABELS):
+        return DOCUMENT_LABELS[doc_id]
+    return f"Doc {doc_id}"
+
 # 默认生成模板：{query} / {context} 为必填占位符（界面修改 System Prompt 时据此校验）
 DEFAULT_SYSTEM_PROMPT = """请根据以下文档回答问题。如果文档中没有相关信息，请如实说明无法回答，不要编造。
 问题: {query}

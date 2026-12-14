@@ -15,7 +15,8 @@ def test_evals_dataset_covers_positive_and_negative_chinese_cases():
     with tempfile.TemporaryDirectory() as tmpdir:
         ds = evals.load_dataset(root_dir=tmpdir)
         rows = [dict(r) for r in ds]
-        assert len(rows) >= 3, f"期望至少 3 条教学样本，实际 {len(rows)}"
+        assert len(rows) == 10, f"期望 10 条教学样本，实际 {len(rows)}"
+        assert all((r.get("reference") or "").strip() for r in rows), "每条样本应包含标准参考答案 reference"
         questions = [r["question"] for r in rows]
         assert any("拉格" in q for q in questions), "应包含知识库已覆盖的中文正向样本"
         assert any("ragas" in q.lower() for q in questions), "应包含知识库未覆盖的超纲拒答负样本"
@@ -80,8 +81,9 @@ def test_compare_versions_build_table_renders_sample_details_and_decision():
 def test_app_mounts_beginner_tabs_and_diagnosis_card_without_breaking_contracts():
     import app
 
-    # 1) 旧契约保护：SAMPLE_CASES 仍为 4 元组，保证 test_zh.py / test_layers.py 零回归
-    assert len(app.SAMPLE_CASES) >= 4
+    # 1) 旧契约保护：SAMPLE_CASES 仍为 4 元组且固定为 10 条（与 evals.DEFAULT_SAMPLES 一致）
+    assert len(app.SAMPLE_CASES) == 10
+    assert [c[0] for c in app.SAMPLE_CASES] == [s["question"] for s in evals.DEFAULT_SAMPLES]
     for item in app.SAMPLE_CASES:
         assert len(item) == 4
 

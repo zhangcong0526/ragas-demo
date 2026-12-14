@@ -336,6 +336,51 @@ def _align_ab_pairs(
     return pairs
 
 
+def _parse_doc_labels(raw: Any) -> List[str]:
+    """把 CSV / 行字典里的文档短标签字段解析为列表（兼容字符串与列表）。"""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    text = str(raw).strip()
+    if not text or text in ("nan", "None", "—", "（无）"):
+        return []
+    return [part.strip() for part in text.split("、") if part.strip()]
+
+
+def _format_retrieval_change(ra: Dict[str, Any], rb: Dict[str, Any]) -> str:
+    """把 A→B 的检索结果变化翻译成小白一眼能看懂的人话（保留 `A → B 篇` 前缀）。"""
+    ca, cb = int(ra.get("n_contexts", 0) or 0), int(rb.get("n_contexts", 0) or 0)
+    prefix = f"{ca} → {cb} 篇"
+    la = _parse_doc_labels(ra.get("retrieved_doc_labels"))
+    lb = _parse_doc_labels(rb.get("retrieved_doc_labels"))
+
+    # 兼容未携带标签字段的旧数据或精简单测
+    if "retrieved_doc_labels" not in ra and "retrieved_doc_labels" not in rb:
+        return prefix
+
+    if not la and not lb:
+        return f"{prefix}（均未找到相关文档）"
+    if la == lb:
+        joined = "」「".join(la)
+        return f"{prefix}（无变化，均找到「{joined}」）"
+
+    added = [x for x in lb if x not in la]
+    removed = [x for x in la if x not in lb]
+    parts: List[str] = []
+    if la:
+        parts.append(f"原「{'」「'.join(la)}」")
+    else:
+        parts.append("原未命中")
+    if added:
+        parts.append(f"新增「{'」「'.join(added)}」")
+    if removed:
+        parts.append(f"减少「{'」「'.join(removed)}」")
+    if not added and not removed:
+        parts.append(f"顺序变为「{'」「'.join(lb)}」")
+    return f"{prefix}：{'，'.join(parts)}"
+
+
 def build_sample_detail_table(
     results: Dict[str, List[Dict[str, Any]]], configs: List[Dict[str, Any]]
 ) -> str:
@@ -371,19 +416,24 @@ def build_sample_detail_table(
     if bridge:
         lines += [bridge, ""]
     lines += [
-        f"| # | 样本问题 | 检索篇数 ({a['id']}→{b['id']}) | 召回率 Recall | 忠实度 Faithfulness | 相关性 Relevancy | 规则覆盖率 | 规则覆盖率怎么算的 | 单条变化解读 |",
+        f"| # | 样本问题 | 检索结果变化 ({a['id']}→{b['id']}) | 精确度 Precision | 召回率 Recall | 忠实度 Faithfulness | 相关性 Relevancy | 规则覆盖率 | 单条变化解读 |",
         "|---|---|---|---|---|---|---|---|---|",
     ]
 
+    rule_calc_notes: List[str] = []
     for idx, (ra, rb) in enumerate(pairs, 1):
         q = str(ra.get("question", ""))
         q_short = q if len(q) <= 16 else (q[:15] + "…")
         ca, cb = ra.get("n_contexts", 0), rb.get("n_contexts", 0)
+        retrieval_change = _format_retrieval_change(ra, rb)
+        cp_a, cp_b = ra.get("context_precision"), rb.get("context_precision")
         cr_a, cr_b = ra.get("context_recall"), rb.get("context_recall")
         fa_a, fa_b = ra.get("faithfulness"), rb.get("faithfulness")
         ar_a, ar_b = ra.get("answer_relevancy"), rb.get("answer_relevancy")
         ru_a, ru_b = ra.get("keypoint_coverage"), rb.get("keypoint_coverage")
         rule_calc = _rule_coverage_explain_cell(ra, rb)
+        if rule_calc != "—":
+            rule_calc_notes.append(f"- **#{idx} {q_short}**：{rule_calc}")
 
         if ca == cb:
             if (cr_b is not None and cr_b == 0.0) and (ru_b is not None and ru_b < 0.2):
@@ -392,25 +442,47 @@ def build_sample_detail_table(
                 note = f"仅命中 {ca} 篇文档，不受 top-k 改动影响（稀释均值差异）"
         elif isinstance(ru_a, (int, float)) and isinstance(ru_b, (int, float)) and (ru_b - ru_a) > 0.1:
             note = "多召回关键文档 → 直接带动下游回答覆盖率大幅提升"
+        elif (
+            isinstance(cr_a, (int, float))
+            and isinstance(cr_b, (int, float))
+            and (cr_b - cr_a) > 0.05
+            and isinstance(cp_a, (int, float))
+            and isinstance(cp_b, (int, float))
+            and (cp_b - cp_a) < -0.05
+        ):
+            note = "经典跷跷板：多找回资料让召回率上涨，但混入陪跑文档拉低了精确度"
         elif isinstance(cr_a, (int, float)) and isinstance(cr_b, (int, float)) and (cr_b - cr_a) > 0.05:
             note = "检索召回率提升，给生成层补充了有效上下文"
+        elif isinstance(cp_a, (int, float)) and isinstance(cp_b, (int, float)) and (cp_b - cp_a) < -0.05:
+            note = "新增文档多为陪跑噪声，精确度下降（说明 top-k 不是越大越好）"
         elif isinstance(fa_a, (int, float)) and isinstance(fa_b, (int, float)) and (fa_b - fa_a) < -0.15:
             note = "多召回文档引入了噪声，导致忠实度回落"
         else:
             note = "检索篇数变化，但核心得分基本持平（±0.1 内属评委正常波动）"
 
         lines.append(
-            f"| {idx} | {q_short} | {ca} → {cb} 篇 | {_short_cell(cr_a, cr_b)} | "
-            f"{_short_cell(fa_a, fa_b)} | {_short_cell(ar_a, ar_b)} | {_short_cell(ru_a, ru_b)} | {rule_calc} | {note} |"
+            f"| {idx} | {q_short} | {retrieval_change} | {_short_cell(cp_a, cp_b)} | {_short_cell(cr_a, cr_b)} | "
+            f"{_short_cell(fa_a, fa_b)} | {_short_cell(ar_a, ar_b)} | {_short_cell(ru_a, ru_b)} | {note} |"
         )
+
+    if rule_calc_notes:
+        lines += [
+            "",
+            "<details>",
+            "<summary>🔍 选看：展开查看「规则覆盖率」逐题 2-gram 算术拆解（零 LLM、可逐字复现）</summary>",
+            "",
+            *rule_calc_notes,
+            "",
+            "</details>",
+        ]
 
     lines += [
         "",
         "**🧮 分数从哪来（按列一句话）**",
-        "- **检索篇数**：检索器实际返回的文档数——top-k 只是上限，字没撞上就不返回，所以 top-k=3 也可能只返回 1 篇。",
-        "- **召回率 / 精确度**：LLM 裁判把「参考答案」拆成几条断言，逐条判断是否被检索文档支撑——语义判断，没有算术公式，±0.02 内浮动属裁判正常抖动。",
+        "- **检索结果变化**：展示调大 top-k 后「原先找到哪些主题文档 → 新增了哪些主题文档」。如果新增的正好是回答需要的文档，**召回率 Recall** 会涨；如果新增的是无关陪跑文档，**精确度 Precision** 就会被拉低。",
+        "- **精确度 Precision / 召回率 Recall**：精确度看「找来的文档里有用的排得靠不靠前、噪声多不多」，召回率看「参考答案需要的关键信息找全了没有」——两者常呈跷跷板关系，±0.02 内浮动属裁判正常抖动。",
         "- **忠实度 / 相关性**：忠实度 = 裁判把「回答」拆成一句句陈述、数有上下文依据的占比；相关性 = 嵌入模型量「回答与问题」的语义贴合度。",
-        "- **规则覆盖率（唯一可逐字复现）**：评分要点按每 2 字滑窗切片（如「演奏需要在…」→ 演奏、奏需、要在…共 13 片），数回答撞中了多少片、再算占比——「怎么算的」列就是把这道算术摊开给你看。",
+        "- **规则覆盖率（唯一可逐字复现）**：把评分要点按每 2 字滑窗切片，数回答撞中了多少片再算占比（点击上方折叠区可查看每题的精确分子分母）。",
     ]
     return "\n".join(lines)
 

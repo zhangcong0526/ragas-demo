@@ -83,6 +83,7 @@ from rag import (  # noqa: E402
     HybridRetriever,
     SimpleKeywordRetriever,
     default_rag_client,
+    doc_label,
 )
 
 from ragas.llms import llm_factory  # noqa: E402
@@ -171,6 +172,12 @@ SAMPLE_CASES = [
         "- 拉格是印度古典音乐中的旋律框架",
         "拉格是印度古典音乐中的旋律框架。（依据 Doc 0）",
         "正向覆盖题（知识库有答案）→ 预期 ✅ 通过；补齐 Doc 0（核心定义）的覆盖空白",
+    ),
+    (
+        "演奏拉格时有哪些方式和要求？",
+        "- 需要在既定结构内进行即兴发挥 - 可以用各种乐器演奏，也可以人声吟唱",
+        "拉格的演奏需要在既定结构内进行即兴发挥，并且可以用各种乐器演奏，也可以人声吟唱。（依据 Doc 3、Doc 4）",
+        "正向跨文档综合题（需同时命中 Doc 3 与 Doc 4）→ 预期 ✅ 通过；top-k=1 时漏掉关键文档，调到 top-k=3 后召回率显著跃升",
     ),
 ]
 
@@ -326,11 +333,11 @@ KB_DESIGN_GUIDE_MD = textwrap.dedent(
     ---
     ### 🧪 小白实战：怎么搭建你自己的第一份 RAGAS 测试集？
 
-    很多新手以为“随便凑 10 个问题”就是测试集，结果测出来的全是高分，一上线还是被用户骂。观察本项目的 **9 条内置样本**，它其实浓缩了企业级**黄金测试集（Golden Dataset）的 3 类必测题型**：
+    很多新手以为“随便凑 10 个问题”就是测试集，结果测出来的全是高分，一上线还是被用户骂。观察本项目的 **10 条内置样本**，它其实浓缩了企业级**黄金测试集（Golden Dataset）的 3 类必测题型**：
 
     | 题型分类 | 建议配比 | 对应本项目样本 | 它专门用来抓什么 Bug？ |
     |---|---|---|---|
-    | **① 正向基础覆盖题** | **约 60%** | 样本 1、5、6、7、9（演奏 / 种类 / 情感 / 乐器 / 定义） | 验证核心业务知识“检索找不找得到、回答答不答得全”（比如本项目中 Doc 3 和 Doc 4 都有演奏方式，测出 `Recall=0.50`） |
+    | **① 正向基础覆盖题** | **约 60%** | 样本 1、5、6、7、9、10（演奏 / 种类 / 情感 / 乐器 / 定义 / 跨文档综合） | 验证核心业务知识“检索找不找得到、回答答不答得全”（比如样本 10 需同时命中 Doc 3 和 Doc 4，最能看清 `top-k=1 → 3` 的召回跃升） |
     | **② 换问法 / 多跳细节题** | **约 25%** | 样本 4、8（间接问印度、换问法问音乐类型） | 用户不会按文档原话提问！用来测试检索器和评委在同义改写、跨段落拼合时的稳健性 |
     | **③ 超纲拒答负样本** | **约 15%** | 样本 2、3（问 ragas 0.3 框架） | **防幻觉生死线！** 故意问知识库没有或名称相似的问题，检查系统是“诚实拒答”还是“不懂装懂瞎编” |
 
@@ -672,8 +679,8 @@ def run_rag_and_eval(
             score_value = "⚠️ 评测异常"
             score_reason = f"评委 LLM 输出未能解析为 pass/fail：{str(e)[:200]}"
 
-    # 4) 中文解读（独立输出项，不改动原始结果）
-    zh = interpret_in_chinese(question, answer, grading_notes, score_value, score_reason)
+    # 4) 零成本简洁摘要（裁判理由本身已是简体中文，不再额外消耗 1 次 LLM 调用重复翻译）
+    zh = f"{score_value}：{score_reason}" if score_reason else score_value
 
     # 5) State：把本轮问答与判分存下来，分层指标评测与诊断直接复用，避免重跑 LLM
     state = {
@@ -684,6 +691,30 @@ def run_rag_and_eval(
     }
 
     return answer, doc_table, f"{score_value}\n\n{score_reason}".strip(), zh, log_path, state
+
+
+def run_rag_and_eval_ui(
+    question,
+    grading_notes,
+    top_k,
+    rerank=False,
+    min_score=0,
+    temperature=0.0,
+    search_mode=SEARCH_MODES[0],
+    system_prompt=None,
+):
+    """Gradio 界面回调：复用 run_rag_and_eval，省去重复的中文翻译框，保持主界面清爽。"""
+    answer, doc_table, score_text, _zh, log_path, state = run_rag_and_eval(
+        question,
+        grading_notes,
+        top_k,
+        rerank=rerank,
+        min_score=min_score,
+        temperature=temperature,
+        search_mode=search_mode,
+        system_prompt=system_prompt,
+    )
+    return answer, doc_table, score_text, log_path, state
 
 
 def compose_single_diagnosis_md(
@@ -865,7 +896,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
         gr.Markdown(BEGINNER_GUIDE_MD)
 
     with gr.Tab("① RAGAS 评测（主演示 · 单条诊断）"):
-        with gr.Accordion("🧪 小白 3 分钟必做动手实验（点击展开，按顺序试一遍立刻开窍）", open=True):
+        with gr.Accordion("🧪 小白 3 分钟必做动手实验（点击展开：核心实验 A~C + 进阶实验 D~E）", open=False):
             gr.Markdown(HANDS_ON_EXPERIMENTS_MD)
 
         gr.Markdown("### 第一步：选择测试样本与评分标准（评测输入）")
@@ -873,75 +904,70 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             sample_dd = gr.Dropdown(CASE_LABELS, label="内置教学样本（覆盖正向 / 超纲拒答 / 换问法）", value=CASE_LABELS[0])
         question_tb = gr.Textbox(label="问题 (user_input)", value=SAMPLE_CASES[0][0], lines=1)
         ref_box = gr.Textbox(
-            label="📋 参考答案 reference（理想完整回答，供检索层 Precision/Recall 对照）",
+            label="📋 参考答案 reference",
             value=SAMPLE_CASES[0][2],
             lines=2,
             interactive=False,
-            info="提示：端到端 pass/fail 裁判不看参考答案，只看下方的 grading_notes；检索层的精确度/召回率才需要参考答案。",
+            info="仅用于计算检索层 Precision/Recall；端到端裁判只看下方评分标准。",
         )
         notes_tb = gr.Textbox(
-            label="📝 评分标准 grading_notes（每条一个得分点，支持现场修改测试灵敏度）",
+            label="📝 评分标准 grading_notes（每条一个得分点）",
             value=SAMPLE_CASES[0][1],
             lines=2,
-            info="动手试试：加上一条知识库里没有的要求（如“- 必须三人以上合奏”）再点运行，观察判分翻转！",
+            info="可现场修改：加上知识库没有的要求（如“- 三人合奏”）看判分翻转。",
         )
         hint_md = gr.Markdown(f"💡 {SAMPLE_CASES[0][3]}")
-        topk_sl = gr.Slider(1, 5, value=3, step=1, label="检索 top-k（每次从知识库最多取几篇文档喂给模型）")
-        rerank_cb = gr.Checkbox(
-            value=False,
-            label="启用向量重排（Reranker）：把语义最相关的文档顶到第 1 位",
-            info="只对已选出的 top-k 候选重新排序——入选文档不变（Recall 不变），顺序更合理（Context Precision 提升）。勾选前后各跑一次，对比检索面板顺序与 CP 分数！",
-        )
-        thresh_sl = gr.Slider(
-            0,
-            9,
-            value=0,
-            step=1,
-            label="命中数过滤：命中关键词的次数达到滑杆值才入选（0 = 不过滤，默认）",
-            info="把命中太少的「陪跑文档」剔除：候选变少后精确度通常涨、召回率可能跌（跷跷板）。调太高会全部过滤，模型只能诚实拒答。注意：仅「检索方式 = 关键词匹配」时生效（向量模式分数是 0~1 相似度，口径不同）。",
-        )
-        mode_rd = gr.Radio(
-            list(SEARCH_MODES),
-            value=SEARCH_MODES[0],
-            label="检索方式（检索器）：字面 / 语义 / 混合",
-            info="关键词匹配=默认（按字面命中计数，超纲题 0 命中→诚实拒答）；向量语义=按嵌入余弦相似度排序，能接住换问法，但没有「0 命中」概念；混合=命中数+语义相似度融合。切到向量/混合首次运行需嵌入模型就绪（见页面底部状态栏），不可用会自动降级回关键词匹配。",
-        )
-        temp_sl = gr.Slider(
-            0.0,
-            1.0,
-            value=0.0,
-            step=0.1,
-            label="生成温度 temperature（0 = 确定性输出，默认）",
-            info="忠实度 Faithfulness 偏低时的第一板斧就是「调低 temperature」：调高后模型更爱自由发挥、幻觉风险上升。试着调到 0.8 连跑两次同一题，感受判分与回答的抖动！",
-        )
-        with gr.Accordion("✍️ System Prompt 模板（进阶：现场改生成约束，点击展开）", open=False):
+        topk_sl = gr.Slider(1, 5, value=3, step=1, label="检索 top-k（每次从知识库最多取几篇文档）")
+        with gr.Accordion("⚙️ 进阶调参实验（选学：重排、检索方式、阈值、温度、Prompt）", open=False):
+            rerank_cb = gr.Checkbox(
+                value=False,
+                label="启用向量重排（Reranker）",
+                info="只调整候选顺序不增减篇数：Recall 不变，把最相关文档顶到第 1 位（提升 Precision）。",
+            )
+            thresh_sl = gr.Slider(
+                0,
+                9,
+                value=0,
+                step=1,
+                label="关键词命中阈值（Score Threshold，0 = 不过滤）",
+                info="滑块设定最低命中字数门槛，决定哪些文档能喂给模型（低于该值直接淘汰，Precision 通常涨、Recall 可能跌；仅关键词模式生效）。",
+            )
+            mode_rd = gr.Radio(
+                list(SEARCH_MODES),
+                value=SEARCH_MODES[0],
+                label="检索方式（Retriever）",
+                info="关键词=按字面命中；向量语义=按意思匹配（不怕换问法）；混合=两者结合。嵌入不可用时自动回退关键词。",
+            )
+            temp_sl = gr.Slider(
+                0.0,
+                1.0,
+                value=0.0,
+                step=0.1,
+                label="生成温度 temperature（0 = 稳定输出）",
+                info="越低越严谨、越高越爱自由发挥（幻觉与波动增加），可调到 0.8 体验抖动。",
+            )
             prompt_tb = gr.Textbox(
                 value=DEFAULT_SYSTEM_PROMPT,
                 lines=5,
-                label="System Prompt（必须保留 {query} 与 {context} 占位符）",
-                info="忠实度偏低时的第二板斧是「收紧 System Prompt」。试着把「请如实说明无法回答」改成更强硬的「文档未提及的内容一律禁止回答，只输出拒答语」，再跑超纲样本 2 看拒答表现。",
+                label="System Prompt 模板（需保留 {query} 与 {context}）",
+                info="忠实度偏低时收紧此处拒答要求，改完后可跑超纲样本 2 观察效果。",
             )
         run_btn = gr.Button("🚀 第二步：运行 RAG → 端到端判分", variant="primary")
 
         with gr.Row():
             score_box = gr.Textbox(
-                label="RAGAS 端到端判分（DiscreteMetric：pass/fail + 裁判理由）",
+                label="RAGAS 端到端判分（DiscreteMetric：pass/fail + 简体中文裁判理由）",
                 lines=3,
             )
-        zh_box = gr.Textbox(
-            label="🇨🇳 通俗解读（AI 用大白话解释本次判分逻辑，不改变原始分数）",
-            lines=3,
-            interactive=False,
-        )
         with gr.Row():
             answer_box = gr.Textbox(label="RAG 回答 (response)", lines=5)
             docs_box = gr.Textbox(
                 label="检索到的上下文 (retrieved_contexts)",
                 lines=5,
-                info="注：[Doc N] 为知识库原始编号，括号内「生成时编号 Document k」与回答中的引用一一对应；分数含义随检索方式变化：关键词匹配=命中次数（整数）、向量语义=余弦相似度（0～1）、混合=融合分；勾选「启用向量重排」后显示重排后语义相似度（0～1）。",
+                info="[Doc N] 为知识库编号，Document k 对应回答引用；分数随模式为命中次数或 0~1 相似度。",
             )
         log_box = gr.Textbox(
-            label="本次全链路 Trace 日志文件（打开该 JSON 可复盘完整检索得分、Prompt 长度与 Token 用量）"
+            label="本次 Trace 日志路径（打开 JSON 可复盘完整上下文与 Token）"
         )
         run_state = gr.State()
 
@@ -978,7 +1004,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             outputs=[question_tb, notes_tb, ref_box, hint_md],
         )
         run_btn.click(
-            run_rag_and_eval,
+            run_rag_and_eval_ui,
             inputs=[
                 question_tb,
                 notes_tb,
@@ -989,7 +1015,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
                 mode_rd,
                 prompt_tb,
             ],
-            outputs=[answer_box, docs_box, score_box, zh_box, log_box, run_state],
+            outputs=[answer_box, docs_box, score_box, log_box, run_state],
         )
         deep_btn.click(
             run_deep_eval_ui,
@@ -1003,14 +1029,16 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             "全部关于印度古典音乐里的 **“拉格（Raga）”** —— 它的英文叫法 `Raga` 与评测框架 `Ragas` 名字非常像（官方教程故意用这个音乐知识库做示例，正好是个“撞名彩蛋”）。\n\n"
             "所以：**问印度音乐**（知识库里写了）→ 系统找得到资料；**问 `Ragas 0.3` 评测框架**（知识库里一个字没提）→ 系统应该诚实回答“找不到”，而不是拿音乐知识瞎编——下面的超纲负样本就专门用来测这件事。"
         )
-        kb_md = "\n".join(f"- 📄 **Doc {i}**：{d}" for i, d in enumerate(DOCUMENTS))
+        kb_md = "\n".join(
+            f"- 📄 **Doc {i}【{doc_label(i)}】**：{d}" for i, d in enumerate(DOCUMENTS)
+        )
         gr.Markdown(kb_md)
         gr.Markdown(KB_DESIGN_GUIDE_MD)
         gr.Markdown(
             "---\n### 🔬 测试集覆盖度一键体检\n"
             "逐条内置样本**离线**跑一遍关键词检索（不调 LLM、免 API Key、毫秒级），验证两件事：\n"
             "① 每条正向/换问法样本能否命中知识库（资料可达）；每条超纲样本是否 0 命中（拒答预期成立）；\n"
-            "② 5 篇知识库文档是否被 9 条样本完整覆盖（覆盖矩阵）。\n"
+            "② 5 篇知识库文档是否被 10 条样本完整覆盖（覆盖矩阵）。\n"
             "改了 `SAMPLE_CASES` 或知识库文档后，先点这里体检，再去 Tab ① 跑真实评测。"
         )
         cov_btn = gr.Button("▶ 运行覆盖度体检（免 Key、毫秒级）", variant="secondary")
@@ -1038,7 +1066,7 @@ with gr.Blocks(title="RAGAS 评测学习与实战演示") as demo:
             )
         )
         cmp_choice = gr.Radio(
-            choices=["2 条样本（约 30 秒：1 条正向 + 1 条换问法，最易看清检索增益）", "9 条样本（完整测试集：正向 / 换问法 / 2 条超纲拒答负样本，样本更多均值更稳）"],
+            choices=["2 条样本（约 30 秒：1 条正向 + 1 条换问法，最易看清检索增益）", "10 条样本（完整测试集：6 正向 / 2 换问法 / 2 超纲拒答，满足 10 题完整评测）"],
             value="2 条样本（约 30 秒：1 条正向 + 1 条换问法，最易看清检索增益）",
             label="选择实验测试集规模",
         )
