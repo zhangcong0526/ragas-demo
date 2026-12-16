@@ -4,7 +4,7 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402
 from metrics_layer import evaluate_layers, format_layer  # noqa: E402
 

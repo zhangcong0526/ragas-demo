@@ -92,9 +92,8 @@ uv run python evals.py
 ```text
 ragas-demo/
 ├── rag_eval_demo/rag_eval/   # 主工程：Gradio 工作台 + CLI 评测闭环 + 测试 + 详细 README
-├── docs/                     # 深度学习文档
-│   ├── RAGAS小白实战学习指南.md   # 基本用法 → 开展评测 → 读数下结论
-│   └── RAGAS演示讲解稿.md        # 演示与面试逐幕讲解稿
+├── docs/                     # 独立复习与面试讲义
+│   └── RAGAS_0.4_全链路实战与面试讲义.md  # 零门槛独立讲义：原理 → 搭建 → 评测 → 读数决策 → 踩坑 → 工程落地与面试拷问
 ├── make_shortcut.py          # 生成桌面快捷方式
 └── pyproject.toml            # 仓库级 Python 配置
 ```

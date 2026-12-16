@@ -73,7 +73,7 @@ rag_eval/
 │   ├── datasets/         # ragas.Dataset 落盘的测试集 CSV
 │   ├── experiments/      # @experiment 落盘的每次实验明细 CSV
 │   └── logs/             # 每次 RAG 问答的完整上下文快照 JSON
-└── test_*.py             # 自动化验收与回归测试脚本
+└── tests/                # 7 个自动化验收与回归测试脚本（test_*.py）
 ```
 
 ---
@@ -81,19 +81,17 @@ rag_eval/
 ## 四、一键自检与验收命令
 
 ```powershell
-.\.venv\Scripts\python.exe test_diagnosis.py      # 诊断与结论引擎单元测试（毫秒级，免 Key）
-.\.venv\Scripts\python.exe test_beginner_flow.py  # 最小 CLI 数据集、对比表与 UI 挂载测试
-.\.venv\Scripts\python.exe test_embed.py          # 验证百炼/本地嵌入模型可用性
-.\.venv\Scripts\python.exe test_zh.py             # 验证 8 条内置样本端到端判分与中文理由
-.\.venv\Scripts\python.exe test_layers.py         # 验证分层四指标并发与缺参考答案跳过容错
-.\.venv\Scripts\python.exe test_compare.py        # 验证 A/B 实验跑批与三层决策报告输出
-.\.venv\Scripts\python.exe test_ui_logic.py       # 验证 UI 回调契约与多次运行稳定性
+.\.venv\Scripts\python.exe tests\test_diagnosis.py      # 诊断与结论引擎单元测试（毫秒级，免 Key）
+.\.venv\Scripts\python.exe tests\test_beginner_flow.py  # 最小 CLI 数据集、对比表与 UI 挂载测试
+.\.venv\Scripts\python.exe tests\test_embed.py          # 验证百炼/本地嵌入模型可用性
+.\.venv\Scripts\python.exe tests\test_zh.py             # 验证 8 条内置样本端到端判分与中文理由
+.\.venv\Scripts\python.exe tests\test_layers.py         # 验证分层四指标并发与缺参考答案跳过容错
+.\.venv\Scripts\python.exe tests\test_compare.py        # 验证 A/B 实验跑批与三层决策报告输出
+.\.venv\Scripts\python.exe tests\test_ui_logic.py       # 验证 UI 回调契约与多次运行稳定性
 ```
 
-配套深度学习文档请阅读仓库顶层 `docs/` 目录下的：
-- `docs/RAGAS操作指引SOP与AI测试重点手册.md`（定稿版标准操作指引 SOP、项目全景、小白须知与 AI 测试核心能力清单）
-- `docs/RAGAS小白实战学习指南.md`（零基础系统学习：基本用法 → 开展评测 → 读数下结论）
-- `docs/RAGAS演示讲解稿.md`（演示与面试逐幕讲解稿）
+配套复习与面试讲义请阅读仓库顶层 `docs/` 目录下的唯一终版文档：
+- `docs/RAGAS_0.4_全链路实战与面试讲义.md`（零门槛独立讲义：原理 → 搭建 → 评测 → 读数决策 → 踩坑 → 工程落地与面试拷问 → RAGAS vs DeepEval）
 
 ---
 

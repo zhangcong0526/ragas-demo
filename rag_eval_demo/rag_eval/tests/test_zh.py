@@ -2,7 +2,7 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import app  # noqa: E402  (仅导入，不 launch)
 
 for i, (q, notes, ref, expect) in enumerate(app.SAMPLE_CASES, 1):
